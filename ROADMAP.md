@@ -20,14 +20,20 @@ mock 엔진으로 대신한다. 나중에 vLLM/SGLang으로 바꿔도 위쪽(API
 
 | # | 주제 | 상태 |
 |---|---|---|
-| 1 | HTTP · OpenAI 호환 API · 스트리밍(SSE) · **TTFT/TPOT/ITL/E2E 측정** | 진행 중 |
-| 2 | 인증(API Key → JWT/OIDC) · 인가(모델별 scope) · 한도(토큰 버킷, 토큰량 quota) | |
+| 1 | HTTP · OpenAI 호환 API · 스트리밍(SSE) · **TTFT/TPOT/ITL/E2E 측정** | ✅ |
+| 2 | 인증(API Key · JWT/JWKS) · 인가(테넌트별 모델) · 한도(RPM 토큰버킷 · 동시성 · 일일 토큰 예약/정산) | ✅ |
 | 3 | 게이트웨이(Envoy/Kong 중 택1) — 라우팅·TLS·rate limit 분리 | |
 | 4 | 컨테이너화 + k3s(k3d) 로컬 클러스터 — CPU 노드풀 / GPU 노드풀(taint·label) | |
 | 5 | Observability — Prometheus 메트릭, Loki 로그, OpenTelemetry 트레이스(APM), Grafana | |
 | 6 | 보안 — 민감정보 토큰화(PII), 시크릿 관리, NetworkPolicy, 감사 로그 | |
 | 7 | 툴 콜링 · MCP 서버 연동 | |
-| 8 | 클라우드 — VPC · IAM(IRSA/Workload Identity) · GPU 노드 · NVIDIA device plugin 확인 | |
-| 9 | 실제 엔진 서빙 — vLLM / SGLang, 모델은 HF → 스토리지(S3/GCS) 업로드 + sha 검증 | |
+| 8 | 네트워크·권한 — VPC 대신 namespace+NetworkPolicy, IAM 대신 ServiceAccount/RBAC·MinIO 버킷 정책, GPU 노드는 fake-gpu-operator로 `nvidia.com/gpu` 스케줄링·device plugin 흐름 재현 | |
+| 9 | 실제 엔진 서빙 — vLLM CPU 백엔드 + 작은 모델(0.5B), HF → MinIO(S3 호환) 업로드 + revision sha 검증 | |
 | 10 | 배포 파이프라인 — 태그 기반 CI → GitOps(Argo CD) YAML 생성 → header 릴리스 | |
-| 11 | 스케일 아웃 — TP/PP/DP/EP, 멀티노드(Ray/LWS), 수십~수백 GPU | |
+| 11 | 스케일 아웃 — DP 복제 + prefix-aware 라우팅은 로컬에서 실측, TP/PP/EP·멀티노드(LWS/Ray)는 매니페스트·계산으로 | |
+
+## 로컬 전용 원칙 (2026-12-05 결정)
+클라우드 없이 맥 한 대(arm64, Docker 8GB)에서 한다.
+- 클라우드 리소스 → 로컬 대응물: S3 → **MinIO**, EKS/GKE → **k3d(k3s)** 멀티노드, VPC → **NetworkPolicy**, IAM → **RBAC + 버킷 정책**
+- NVIDIA GPU는 없다 → `nvidia.com/gpu` 리소스는 **fake-gpu-operator**로 흉내, 실제 추론은 vLLM **CPU** 백엔드.
+  매니페스트는 GPU 클러스터에서도 그대로 쓰이게(노드 셀렉터·리소스 값만 다르게) 짠다.

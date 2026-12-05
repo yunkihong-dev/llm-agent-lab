@@ -16,7 +16,7 @@ make up ENGINE=ollama        # 진짜 모델(Ollama gemma3:4b): 실제 답변 (O
 make ask Q="하늘은 왜 파래?"                 # 켜져 있는 엔진을 자동으로 사용
 make ask MODEL=llama3.1:latest Q="..."   # 다른 모델 (api.yaml 허용 목록에 추가 필요)
 
-make bench C=16 N=64         # 속도 측정 (ENGINE=ollama 붙이면 진짜 모델로)
+make bench C=16 N=64         # 속도 측정 (켜져 있는 엔진으로)
 make token T=team-a          # JWT 발급
 make test                    # API 테스트
 make down

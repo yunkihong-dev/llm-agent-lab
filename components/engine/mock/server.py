@@ -5,6 +5,10 @@ GPU 없이 위쪽 계층(API·게이트웨이·벤치)을 개발하기 위한 �
   - prefill: 프롬프트 토큰 수에 비례 → TTFT
   - decode : 토큰당 고정 시간 + 동시 요청이 많을수록 느려짐(배칭 부하) → TPOT/ITL
 
+툴 콜링(6단계): 요청에 tools가 있으면 "툴을 부르겠다"는 응답(tool_calls)을 흉내 낸다.
+  마지막 user 메시지 뒤에 툴 결과(role=tool)가 mock_tool_steps(기본 1)개 쌓일 때까지는 툴을 부르고, 그 뒤에는 글로 답한다.
+  mock_parallel=N이면 한 번에 N개를 부른다. 모델 없이도 에이전트 루프·한도·트레이스를 실험할 수 있다.
+
 관측: vLLM과 같은 이름의 메트릭(vllm:*)을 /metrics로 내고, 요청마다 queue/prefill/decode span을 남긴다.
 나중에 진짜 vLLM으로 바꿔도 대시보드와 PromQL을 그대로 쓰기 위해서다.
 """
@@ -68,6 +72,30 @@ def count_tokens(messages) -> int:
     return max(1, sum(len(m.get("content") or "") for m in messages) // 4)
 
 
+def plan_tool_calls(body) -> list[dict]:
+    """이번 턴에 부를 툴 목록. 빈 목록이면 글로 답한다."""
+    tools, messages = body.get("tools") or [], body.get("messages", [])
+    if not tools or body.get("tool_choice") == "none":
+        return []
+    last_user = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    done = sum(1 for m in messages[last_user + 1:] if m.get("role") == "tool")
+    if done >= int(body.get("mock_tool_steps", os.getenv("MOCK_TOOL_STEPS", "1"))):
+        return []
+    question = (messages[last_user].get("content") or "") if last_user >= 0 else ""
+    calls = []
+    for k in range(int(body.get("mock_parallel", 1))):
+        fn = tools[(done + k) % len(tools)]["function"]
+        props = (fn.get("parameters") or {}).get("properties") or {}
+        args = {}
+        for name in (fn.get("parameters") or {}).get("required") or []:   # 스키마를 보고 그럴듯한 인자를 채운다
+            t = props.get(name, {})
+            args[name] = (t["enum"][0] if t.get("enum") else 1 if t.get("type") in ("integer", "number")
+                          else True if t.get("type") == "boolean" else question[:60])
+        calls.append({"id": f"call_{uuid.uuid4().hex[:12]}", "type": "function",
+                      "function": {"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False)}})
+    return calls
+
+
 def chunk(rid, created, delta, finish=None):
     return {
         "id": rid, "object": "chat.completion.chunk", "created": created, "model": MODEL,
@@ -97,7 +125,12 @@ async def chat(req: Request):
     messages = body.get("messages", [])
     max_tokens = int(body.get("max_tokens") or 64)
     stream = bool(body.get("stream"))
-    prompt_tokens = count_tokens(messages)
+    # 툴 정의(JSON 스키마)도 프롬프트의 일부다 → 툴이 많을수록 매 요청의 prefill이 길어진다
+    prompt_tokens = count_tokens(messages) + len(json.dumps(body.get("tools") or [])) // 4
+    tool_calls = plan_tool_calls(body)
+    if tool_calls:   # 툴 콜도 토큰으로 생성된다: 이름+인자 JSON 길이만큼
+        max_tokens = max(1, sum(len(c["function"]["name"]) + len(c["function"]["arguments"]) for c in tool_calls) // 4)
+    finish = "tool_calls" if tool_calls else "length"
     rid, created = f"chatcmpl-{uuid.uuid4().hex[:24]}", int(time.time())
 
     # span은 컨텍스트를 직접 넘겨서 만든다(스트리밍 제너레이터는 요청 핸들러가 끝난 뒤에도 돌기 때문)
@@ -162,8 +195,8 @@ async def chat(req: Request):
         text = "".join([t async for t in generate()])
         return JSONResponse({
             "id": rid, "object": "chat.completion", "created": created, "model": MODEL,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                         "finish_reason": "length"}],
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": None, "tool_calls": tool_calls}
+                         if tool_calls else {"role": "assistant", "content": text}, "finish_reason": finish}],
             "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": max_tokens,
                       "total_tokens": prompt_tokens + max_tokens},
         })
@@ -171,9 +204,24 @@ async def chat(req: Request):
     async def sse():
         # SSE 형식: "data: <json>\n\n" 을 반복하고, 마지막에 "data: [DONE]\n\n"
         yield f"data: {json.dumps(chunk(rid, created, {'role': 'assistant'}))}\n\n"
-        async for tok in generate():
-            yield f"data: {json.dumps(chunk(rid, created, {'content': tok}), ensure_ascii=False)}\n\n"
-        final = chunk(rid, created, {}, "length")
+        if tool_calls:
+            # OpenAI 스트리밍 형식: 첫 조각에 id·이름, 그 뒤로 arguments 문자열이 잘려서 온다 → 받는 쪽이 index별로 이어 붙여야 한다
+            parts = [{"index": i, "id": c["id"], "type": "function", "function": {"name": c["function"]["name"], "arguments": ""}}
+                     for i, c in enumerate(tool_calls)]
+            for i, c in enumerate(tool_calls):
+                a = c["function"]["arguments"]
+                parts += [{"index": i, "function": {"arguments": a[j:j + 12]}} for j in range(0, len(a), 12)]
+            n = 0
+            async for _ in generate():   # 시간 특성(큐·prefill·decode)은 글 생성과 같게
+                if n < len(parts):
+                    yield f"data: {json.dumps(chunk(rid, created, {'tool_calls': [parts[n]]}), ensure_ascii=False)}\n\n"
+                n += 1
+            for part in parts[n:]:
+                yield f"data: {json.dumps(chunk(rid, created, {'tool_calls': [part]}), ensure_ascii=False)}\n\n"
+        else:
+            async for tok in generate():
+                yield f"data: {json.dumps(chunk(rid, created, {'content': tok}), ensure_ascii=False)}\n\n"
+        final = chunk(rid, created, {}, finish)
         final["usage"] = {"prompt_tokens": prompt_tokens, "completion_tokens": max_tokens,
                           "total_tokens": prompt_tokens + max_tokens}
         yield f"data: {json.dumps(final)}\n\n"

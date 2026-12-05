@@ -11,6 +11,9 @@ receivers:
       - job_name: engine
         scrape_interval: 5s
         static_configs: [{targets: ["host.docker.internal:8001"]}]
+      - job_name: agent
+        scrape_interval: 5s
+        static_configs: [{targets: ["host.docker.internal:8003"]}]
       - job_name: gateway        # Envoy admin의 Prometheus 형식 통계
         scrape_interval: 5s
         metrics_path: /stats/prometheus

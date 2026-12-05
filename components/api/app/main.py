@@ -39,7 +39,13 @@ def load_config(path=None) -> dict:
 def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None, redis=None) -> FastAPI:
     cfg = cfg or load_config()
     engine_url = os.getenv("ENGINE_URL", cfg.get("engine_url", "http://127.0.0.1:8001"))
-    client = engine or httpx.AsyncClient(base_url=engine_url, timeout=httpx.Timeout(300, connect=5))
+    default_client = engine or httpx.AsyncClient(base_url=engine_url, timeout=httpx.Timeout(300, connect=5))
+    # 모델 → 엔진. 테스트처럼 engine을 직접 넣어 준 경우에는 전부 그 엔진으로 간다.
+    routes: dict[str, httpx.AsyncClient] = {}
+    for name, e in ({} if engine else cfg.get("model_engines") or {}).items():
+        c = httpx.AsyncClient(base_url=os.getenv(f"ENGINE_URL_{name.upper()}", e["url"]),
+                              timeout=httpx.Timeout(300, connect=5))
+        routes |= {m: c for m in e.get("models", [])}
     authenticate = Authenticator(cfg)
     # REDIS_URL이 있으면 API 여러 대가 한도를 공유(Redis), 없으면 프로세스 메모리
     limiter = make_limiter(cfg, os.getenv("REDIS_URL", cfg.get("redis_url")), redis)
@@ -89,9 +95,9 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None,
     async def health():  # 인증 없음: k8s probe / 로드밸런서용
         # 엔진마다 health 경로가 달라서(vLLM /health, Ollama 없음) OpenAI 공통 /v1/models로 본다
         try:
-            r = await client.get("/v1/models", timeout=2)
+            r = await default_client.get("/v1/models", timeout=2)
             r.raise_for_status()
-            return {"api": "ok", "engine": str(client.base_url),
+            return {"api": "ok", "engine": str(default_client.base_url),
                     "engine_models": [m["id"] for m in r.json().get("data", [])]}
         except (httpx.HTTPError, ValueError) as e:
             return JSONResponse({"api": "ok", "engine": f"down: {e!r}"}, status_code=503)
@@ -101,6 +107,17 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None,
         who = authenticate(request)
         allowed = limiter.policies[who.tenant].models if who.tenant in limiter.policies else []
         return {"object": "list", "data": [{"id": m, "object": "model"} for m in allowed]}
+
+    @app.get("/v1/me")
+    async def me(request: Request):
+        # "이 자격증명은 누구이고 무엇을 할 수 있나". 에이전트가 사용자의 자격증명을 그대로 들고 와서 묻는다
+        # → 권한의 원천은 API 한 곳. 에이전트는 자기 권한이 없다.
+        who = authenticate(request)
+        p = limiter.policies.get(who.tenant)
+        if p is None:
+            raise ApiError(403, f"unknown tenant '{who.tenant}'", "unknown_tenant")
+        return {"tenant": who.tenant, "subject": who.subject, "auth": who.method,
+                "models": p.models, "tools": p.tools}
 
     @app.get("/v1/usage")
     async def usage(request: Request):
@@ -127,7 +144,7 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None,
             body["max_tokens"] = max_tokens  # 정산 기준을 명확히: 생략 시 기본값을 박아서 보낸다
             with rec.step("admit"):
                 ticket, rl_headers = await limiter.admit(who.tenant, model,
-                                                         estimate_prompt_tokens(body.get("messages", [])),
+                                                         estimate_prompt_tokens(body.get("messages", []), body.get("tools")),
                                                          max_tokens)
         except ApiError as e:
             rec.finish(e.status, e.code)
@@ -136,6 +153,7 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None,
             rec.finish(500, "internal_error")
             raise
         headers = rec.engine_headers({"x-request-id": request.state.rid, "x-tenant": who.tenant})
+        client = routes.get(model, default_client)
 
         try:
             if not rec.stream:
@@ -167,8 +185,8 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None,
                         if not line.startswith(b"data: {"):
                             finished = finished or line.startswith(b"data: [DONE]")
                             continue
-                        if rec.ttft is None and (b'"content"' in line or b'"tool_calls"' in line) \
-                                and b'"content":""' not in line and b'"content": ""' not in line:
+                        if rec.ttft is None and (b'"tool_calls"' in line or (
+                                b'"content"' in line and b'"content":""' not in line and b'"content": ""' not in line)):
                             rec.first_token()
                         if b'"usage"' in line:
                             u = json.loads(line[6:]).get("usage") or {}

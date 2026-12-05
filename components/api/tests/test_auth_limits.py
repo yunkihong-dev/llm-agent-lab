@@ -107,7 +107,7 @@ async def test_model_not_allowed_403(api):
 
 async def test_models_list_is_per_tenant(api):
     ids = lambda r: sorted(m["id"] for m in r.json()["data"])
-    assert ids(await api.get("/v1/models", headers=A)) == ["gemma3:4b", "mock-7b"]
+    assert ids(await api.get("/v1/models", headers=A)) == ["gemma3:4b", "kimi-k3:cloud", "llama3.1:latest", "mock-7b"]
     assert ids(await api.get("/v1/models", headers=B)) == ["mock-70b", "mock-7b"]
 
 
@@ -244,3 +244,50 @@ async def test_rejected_request_still_has_a_trace(api):
     assert r.status_code == 403 and len(r.headers["x-trace-id"]) == 32
     root = {s.name: s for s in spans_api.get_finished_spans()}["POST /v1/chat/completions"]
     assert root.attributes["llm.reason"] == "model_not_allowed"
+
+
+# ------------------------------------------------------------------ 6단계: 툴 콜링
+CALC = [{"type": "function", "function": {"name": "calculator", "description": "계산",
+         "parameters": {"type": "object", "properties": {"expression": {"type": "string"}},
+                        "required": ["expression"]}}}]
+
+
+async def test_tool_call_passes_through_non_stream(api):
+    r = await api.post("/v1/chat/completions", headers=A, json=chat(content="2+3은?") | {"tools": CALC})
+    choice = r.json()["choices"][0]
+    assert choice["finish_reason"] == "tool_calls"
+    call = choice["message"]["tool_calls"][0]
+    assert call["function"]["name"] == "calculator"
+    assert json.loads(call["function"]["arguments"]) == {"expression": "2+3은?"}
+    # 툴 결과를 붙여 다시 보내면 글로 답한다
+    msgs = [{"role": "user", "content": "2+3은?"}, choice["message"],
+            {"role": "tool", "tool_call_id": call["id"], "content": "5"}]
+    r = await api.post("/v1/chat/completions", headers=A,
+                       json={"model": "mock-7b", "max_tokens": 4, "messages": msgs, "tools": CALC})
+    assert r.json()["choices"][0]["finish_reason"] == "length"
+    assert r.json()["choices"][0]["message"]["content"]
+
+
+async def test_tool_call_stream_arguments_arrive_in_pieces_and_count_as_first_token(api):
+    before = metric("llm_api_ttft_seconds_count", model="mock-7b")
+    name, args, finish = None, "", None
+    async with api.stream("POST", "/v1/chat/completions", headers=A,
+                          json=chat(stream=True, content="12 곱하기 34를 계산해 줘") | {"tools": CALC}) as r:
+        async for line in r.aiter_lines():
+            if not line.startswith("data: {"):
+                continue
+            for ch in json.loads(line[6:])["choices"]:
+                for tc in ch["delta"].get("tool_calls", []):
+                    name = tc["function"].get("name") or name
+                    args += tc["function"].get("arguments", "")
+                finish = ch["finish_reason"] or finish
+    assert (name, finish) == ("calculator", "tool_calls")
+    assert json.loads(args) == {"expression": "12 곱하기 34를 계산해 줘"}   # 조각을 이어 붙여야 JSON이 된다
+    assert metric("llm_api_ttft_seconds_count", model="mock-7b") == before + 1
+
+
+async def test_me_reports_tenant_tools(api):
+    assert (await api.get("/v1/me", headers=A)).json()["tools"] == ["*"]
+    b = (await api.get("/v1/me", headers=B)).json()
+    assert b["tenant"] == "team-b" and "platform__calculator" in b["tools"]
+    assert (await api.get("/v1/me")).status_code == 401

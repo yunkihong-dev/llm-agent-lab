@@ -1,21 +1,32 @@
 # API 서버 설정 — 인증 수단, 테넌트별 권한·한도
-engine_url: http://127.0.0.1:8001
+engine_url: http://127.0.0.1:8001      # 기본 엔진 (env ENGINE_URL로 덮어쓰기)
+
+# 모델에 따라 다른 엔진으로 보낸다(6단계). 여기 없는 모델은 기본 엔진으로 간다.
+# 덕분에 mock(부하·인프라 실험)과 실제 모델(Ollama)을 동시에 쓸 수 있다. 주소는 env ENGINE_URL_<이름>으로 덮어쓴다.
+model_engines:
+  ollama:
+    url: http://127.0.0.1:11434
+    # kimi-k3:cloud 는 Ollama 클라우드 모델이다: 맥이 아니라 ollama.com에서 돈다(계정에 크레딧/구독 필요, 프롬프트가 밖으로 나감)
+    models: ["gemma3:4b", "llama3.1:latest", "kimi-k3:cloud"]
 default_max_tokens: 256
 
 # 인가·한도의 단위는 "테넌트"(팀/서비스). 키나 토큰은 결국 테넌트 하나로 귀결된다.
 tenants:
   team-a:            # 일반 팀
-    models: [mock-7b, "gemma3:4b"]
+    models: [mock-7b, "gemma3:4b", "llama3.1:latest", "kimi-k3:cloud"]
+    tools: ["*"]     # 에이전트가 쓸 수 있는 툴 (6단계). "서버__툴" 이름 또는 "서버__*"
     rpm: 60
     tokens_per_day: 200000
     max_concurrency: 8
   team-b:            # 작은 한도로 429를 실험하는 팀
     models: [mock-7b, mock-70b]
+    tools: [platform__calculator, platform__current_time]   # 플랫폼 상태를 보는 툴은 못 쓴다
     rpm: 5
     tokens_per_day: 3000
     max_concurrency: 2
   bench:             # 부하 테스트 전용
     models: [mock-7b, "gemma3:4b"]
+    tools: ["*"]
     rpm: 100000
     tokens_per_day: 1000000000
     max_concurrency: 256

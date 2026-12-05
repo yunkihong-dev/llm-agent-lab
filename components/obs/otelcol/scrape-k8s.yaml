@@ -11,6 +11,9 @@ receivers:
       - job_name: engine
         scrape_interval: 5s
         dns_sd_configs: [{names: ["engine-pods"], type: A, port: 8001, refresh_interval: 5s}]
+      - job_name: agent
+        scrape_interval: 5s
+        dns_sd_configs: [{names: ["agent"], type: A, port: 8003, refresh_interval: 5s}]
       - job_name: gateway        # Envoy admin의 Prometheus 형식 통계
         scrape_interval: 5s
         metrics_path: /stats/prometheus

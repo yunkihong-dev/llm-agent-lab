@@ -12,7 +12,8 @@
 import math
 import time
 import uuid
-from dataclasses import dataclass
+import json
+from dataclasses import dataclass, field
 
 from .errors import ApiError
 
@@ -26,11 +27,15 @@ class TenantPolicy:
     rpm: int
     tokens_per_day: int
     max_concurrency: int
+    tools: list[str] = field(default_factory=list)   # 에이전트가 이 테넌트 대신 부를 수 있는 툴. "*"는 전부
 
 
-def estimate_prompt_tokens(messages) -> int:
+def estimate_prompt_tokens(messages, tools=None) -> int:
     # 엔진과 같은 근사(4글자≈1토큰). 정확한 값은 응답의 usage로 정산한다.
-    return max(1, sum(len(m.get("content") or "") for m in messages) // 4)
+    # 툴 정의와 지난 툴 호출(인자)도 프롬프트다 — 에이전트는 스텝마다 이것들을 전부 다시 보낸다.
+    chars = sum(len(m.get("content") or "") + (len(json.dumps(m["tool_calls"])) if m.get("tool_calls") else 0)
+                for m in messages)
+    return max(1, (chars + (len(json.dumps(tools)) if tools else 0)) // 4)
 
 
 def utc_day(ts: float) -> str:

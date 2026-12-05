@@ -117,6 +117,9 @@ static_resources:
               routes:
               - match: {path: "/health"}
                 route: {cluster: api, timeout: 5s}
+              # 에이전트 실행(6단계). 한 번의 요청이 모델 호출 여러 번 + 툴 실행 → 재시도하지 않는다(중복 실행·과금)
+              - match: {prefix: "/v1/agent/"}
+                route: {cluster: agent, timeout: 600s, idle_timeout: 60s}
               - match: {prefix: "/v1/"}
                 route:
                   cluster: api
@@ -188,6 +191,19 @@ static_resources:
       unhealthy_threshold: 2
       healthy_threshold: 1
       http_health_check: {path: /health}
+
+  - name: agent
+    type: STRICT_DNS
+    dns_lookup_family: V4_ONLY
+    ignore_health_on_host_removal: true
+    dns_refresh_rate: 2s
+    connect_timeout: 2s
+    lb_policy: LEAST_REQUEST
+    load_assignment:
+      cluster_name: agent
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: agent, port_value: 8003}}}
 
   # 관측 수집기(OTel Collector, OTLP gRPC). 로컬은 docker 네트워크의 별칭 obs, k8s는 Service obs
   - name: otel

@@ -20,11 +20,14 @@ spec:
       terminationGracePeriodSeconds: 620
       containers:
       - name: api
-        image: llm-api:0.2.0
+        image: llm-api:0.2.0   # 태그는 Makefile이 pyproject 버전으로 바꾼다
         ports: [{containerPort: 8000}]
         env:
         - {name: ENGINE_URL, value: "http://engine:8001"}
         - {name: REDIS_URL, value: "redis://redis:6379/0"}
+        # 5단계: 트레이스·로그를 보낼 수집기. 메트릭은 반대로 수집기가 :8000/metrics를 긁어 간다
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://obs:4318"}
+        - {name: API_VERSION, value: "0.2.0"}
         volumeMounts: [{name: config, mountPath: /app/config, readOnly: true}]
         lifecycle:
           preStop: {exec: {command: ["python", "-c", "import time; time.sleep(15)"]}}

@@ -41,3 +41,11 @@ spec:
   ports:
   - {name: https, port: 9443, targetPort: 8443}
   - {name: http, port: 9080, targetPort: 8080}
+---
+# Envoy admin(통계). 클러스터 안에서만 — 수집기가 /stats/prometheus를 긁는다. 밖(LoadBalancer)에는 내놓지 않는다
+apiVersion: v1
+kind: Service
+metadata: {name: gateway-admin, namespace: llm}
+spec:
+  selector: {app: gateway}
+  ports: [{name: admin, port: 9901}]

@@ -24,6 +24,11 @@ else
   TLS := --cacert $(CA)
 endif
 include components/gateway/version.env
+include components/obs/version.env
+OBS_NAME := llm-obs
+NET := llm-net
+# 관측 스택(make obs-up)이 켜져 있을 때만 API·엔진이 트레이스/로그를 내보낸다 (필요할 때만 평가되는 변수)
+OTEL_ENV = $(shell docker ps -q -f name=^$(OBS_NAME)$$ 2>/dev/null | grep -q . && echo OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318)
 
 # ask/bench는 지금 켜져 있는 엔진의 모델을 자동으로 쓴다 (make up 때 기록). MODEL=... 로 덮어쓰기 가능
 ifeq ($(K8S),1)
@@ -37,24 +42,51 @@ up: down   # 켜져 있던 게 있으면 끄고 새로 켠다
 ifeq ($(ENGINE),ollama)
 	@curl -sf localhost:11434/api/version >/dev/null || (echo "Ollama가 꺼져 있어요. Ollama 앱을 켜거나 'ollama serve'를 먼저 실행하세요." && exit 1)
 else
-	@cd components/engine/mock && (uv run uvicorn server:app --port 8001 --log-level warning > ../../../$(RUN)/engine.log 2>&1 & echo $$! > ../../../$(RUN)/engine.pid)
+	@cd components/engine/mock && (env $(OTEL_ENV) uv run uvicorn server:app --port 8001 --log-level warning > ../../../$(RUN)/engine.log 2>&1 & echo $$! > ../../../$(RUN)/engine.pid)
 endif
 	@(python3 -m http.server 8090 --bind 0.0.0.0 --directory components/ui > $(RUN)/ui.log 2>&1 & echo $$! > $(RUN)/ui.pid)
-	@cd components/api && (ENGINE_URL=$(ENGINE_URL) uv run uvicorn app.main:app --port 8000 --log-level warning > ../../$(RUN)/api.log 2>&1 & echo $$! > ../../$(RUN)/api.pid)
+	@cd components/api && (env $(OTEL_ENV) API_VERSION=$(API_V) ENGINE_URL=$(ENGINE_URL) uv run uvicorn app.main:app --port 8000 --log-level warning > ../../$(RUN)/api.log 2>&1 & echo $$! > ../../$(RUN)/api.pid)
 	@curl -s --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null localhost:8000/health
 	@components/gateway/mkcert.sh >/dev/null
-	@docker run -d --name $(GW_NAME) --add-host api:host-gateway --add-host ui:host-gateway -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
+	@docker network inspect $(NET) >/dev/null 2>&1 || docker network create $(NET) >/dev/null
+	@docker run -d --name $(GW_NAME) --network $(NET) --network-alias gateway --add-host api:host-gateway --add-host ui:host-gateway -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
 	  -v $(CURDIR)/components/gateway/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro \
 	  -v $(CURDIR)/components/gateway/certs:/certs:ro $(ENVOY_IMAGE) >/dev/null
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:8443/health; echo
 	@echo "$(UP_MODEL)" > $(RUN)/model
-	@echo "engine=$(ENGINE)  model=$(UP_MODEL)"
+	@echo "engine=$(ENGINE)  model=$(UP_MODEL)  obs=$(if $(OTEL_ENV),on (Grafana http://localhost:3000),off (make obs-up 후 make up))"
 	@echo "UI: https://localhost:8443/"
 
 down:
 	@-docker rm -f $(GW_NAME) >/dev/null 2>&1
 	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; pkill -f "http.server 8090"; rm -f $(RUN)/*.pid $(RUN)/model
 	@for i in $$(seq 1 50); do lsof -iTCP:8000 -iTCP:8001 -iTCP:8090 -sTCP:LISTEN >/dev/null || break; perl -e 'select(undef,undef,undef,0.1)'; done; echo stopped
+
+# ===================== 5단계: 관측 스택 (Grafana · Prometheus · Loki · Tempo · OTel Collector) =====================
+#   make obs-up     한 번 켜 두면 make up/down과 무관하게 계속 돈다. 켠 뒤 make up을 다시 해야 API가 내보내기 시작
+#   make obs-down   끄기 (데이터도 사라진다)
+#   make obs        Grafana 대시보드 열기        make trace ID=<x-trace-id>   해당 트레이스 열기
+obs-up:
+	@docker network inspect $(NET) >/dev/null 2>&1 || docker network create $(NET) >/dev/null
+	@-docker rm -f $(OBS_NAME) >/dev/null 2>&1
+	@docker run -d --name $(OBS_NAME) --network $(NET) --network-alias obs \
+	  -p 3000:3000 -p 4317:4317 -p 4318:4318 -p 127.0.0.1:9090:9090 \
+	  -e OTELCOL_EXTRA_ARGS=--config=file:/etc/llm/scrape.yaml \
+	  -v $(CURDIR)/components/obs/otelcol/scrape-local.yaml:/etc/llm/scrape.yaml:ro \
+	  -v $(CURDIR)/components/obs/grafana/dashboards.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/llm.yaml:ro \
+	  -v $(CURDIR)/components/obs/grafana/dashboards:/etc/llm/dashboards:ro $(OBS_IMAGE) >/dev/null
+	@printf "관측 스택 시작 중"; for i in $$(seq 1 90); do docker exec $(OBS_NAME) test -f /tmp/ready 2>/dev/null && break; printf .; sleep 1; done; echo
+	@docker exec $(OBS_NAME) test -f /tmp/ready && echo "Grafana: http://localhost:3000/d/llm-serving  (API가 켜져 있었다면 make up 으로 다시 켜세요)"
+
+obs-down:
+	@-docker rm -f $(OBS_NAME) >/dev/null 2>&1; echo stopped
+
+GRAFANA := $(if $(filter 1,$(K8S)),http://localhost:3001,http://localhost:3000)
+obs:
+	@open "$(GRAFANA)/d/llm-serving"
+
+trace:   # make trace ID=<응답 헤더 x-trace-id>
+	@open '$(GRAFANA)/explore?schemaVersion=1&panes={"a":{"datasource":"tempo","queries":[{"refId":"A","queryType":"traceql","query":"$(ID)"}]}}'
 
 # 질문 한 번:  make ask Q="하늘은 왜 파래?"   (ENGINE=ollama 이면 MODEL 기본값이 gemma3:4b)
 ask:
@@ -97,7 +129,8 @@ k8s-cluster:
 	  --k3s-arg "--node-label=pool=cpu@agent:0" \
 	  --k3s-arg "--node-label=pool=gpu@agent:1" \
 	  --k3s-arg "--node-taint=nvidia.com/gpu=present:NoSchedule@agent:1" \
-	  -p "9443:9443@loadbalancer" -p "9080:9080@loadbalancer" --wait
+	  -p "9443:9443@loadbalancer" -p "9080:9080@loadbalancer" -p "3001:3000@loadbalancer" --wait
+	@docker port k3d-$(CLUSTER)-serverlb | grep -q '^3000/tcp' || k3d cluster edit $(CLUSTER) --port-add "3001:3000@loadbalancer" >/dev/null 2>&1   # 4단계에 만든 클러스터에 Grafana 포트 추가
 	@kubectl --context k3d-$(CLUSTER) get nodes -L pool --no-headers
 
 k8s-images:
@@ -113,14 +146,18 @@ k8s-deploy:
 	@$(K) create configmap envoy-config --from-file=envoy.yaml=$(RUN)/envoy-k8s.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@$(K) create configmap ui-files --from-file=index.html=components/ui/index.html --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@$(K) create secret tls gateway-tls --cert=components/gateway/certs/server.crt --key=components/gateway/certs/server.key --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
-	@for f in redis engine api ui gateway; do \
+	@$(K) create configmap obs-scrape --from-file=scrape.yaml=components/obs/otelcol/scrape-k8s.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@$(K) create configmap obs-provider --from-file=components/obs/grafana/dashboards.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@$(K) create configmap obs-dashboards --from-file=components/obs/grafana/dashboards --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@for f in obs redis engine api ui gateway; do \
 	  h=$$(cat components/api/config/api.yaml $(RUN)/envoy-k8s.yaml components/ui/index.html | shasum | cut -c1-12); \
-	  sed -e "s|CONFIG_HASH|$$h|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" deploy/k8s/$$f.yaml \
+	  oh=$$(cat components/obs/otelcol/scrape-k8s.yaml components/obs/grafana/dashboards.yaml components/obs/grafana/dashboards/* | shasum | cut -c1-12); \
+	  sed -e "s|CONFIG_HASH|$$h|" -e "s|OBS_HASH|$$oh|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|OBS_IMAGE|$(OBS_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e 's|API_VERSION, value: "[0-9.]*"|API_VERSION, value: "$(API_V)"|' -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" deploy/k8s/$$f.yaml \
 	  | kubectl --context k3d-$(CLUSTER) apply -f - | sed 's/^/  /'; done
-	@for d in redis engine api ui gateway; do $(K) rollout status deploy/$$d --timeout=180s | tail -1; done
+	@for d in obs redis engine api ui gateway; do $(K) rollout status deploy/$$d --timeout=420s | tail -1; done   # obs는 첫 실행 때 이미지(약 900MB)를 받느라 몇 분 걸린다
 	@echo mock-7b > $(RUN)/k8s-model
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:9443/health; echo
-	@echo "UI: https://localhost:9443/"
+	@echo "UI: https://localhost:9443/   Grafana: http://localhost:3001/d/llm-serving"
 
 k8s-engine:
 ifeq ($(ENGINE),ollama)
@@ -146,4 +183,4 @@ k8s-status:
 k8s-down:
 	@k3d cluster delete $(CLUSTER)
 
-.PHONY: trust-ca ui up down ask bench token test gw-logs gw-stats k8s-up k8s-cluster k8s-images k8s-deploy k8s-engine k8s-status k8s-down
+.PHONY: obs-up obs-down obs trace trust-ca ui up down ask bench token test gw-logs gw-stats k8s-up k8s-cluster k8s-images k8s-deploy k8s-engine k8s-status k8s-down

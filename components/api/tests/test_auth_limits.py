@@ -172,3 +172,75 @@ async def test_lease_expires_if_api_dies(keypair):
     now[0] += 700                                    # 임대(660s) 만료 후
     t, _ = await lim.admit("team-b", "mock-7b", 1, 1)
     assert t.reserved == 2
+
+
+# ------------------------------------------------------------------ 5단계: 관측
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: E402
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: E402
+from prometheus_client import REGISTRY  # noqa: E402
+
+from app import telemetry  # noqa: E402
+
+spans_api, spans_engine = InMemorySpanExporter(), InMemorySpanExporter()
+telemetry.provider.add_span_processor(SimpleSpanProcessor(spans_api))
+mock_engine.provider.add_span_processor(SimpleSpanProcessor(spans_engine))
+
+
+def metric(name, **labels):
+    return REGISTRY.get_sample_value(name, labels) or 0
+
+
+async def test_metrics_count_requests_tokens_and_latency(api):
+    ok = dict(tenant="team-a", model="mock-7b", status="200", reason="ok")
+    before = metric("llm_api_requests_total", **ok)
+    ttft_before = metric("llm_api_ttft_seconds_count", model="mock-7b")
+    tok_before = metric("llm_api_tokens_total", tenant="team-a", model="mock-7b", type="completion")
+    async with api.stream("POST", "/v1/chat/completions", headers=A, json=chat(stream=True)) as r:
+        await r.aread()
+    assert metric("llm_api_requests_total", **ok) == before + 1
+    assert metric("llm_api_ttft_seconds_count", model="mock-7b") == ttft_before + 1
+    assert metric("llm_api_tokens_total", tenant="team-a", model="mock-7b", type="completion") == tok_before + 8
+    assert metric("llm_api_inflight_requests", model="mock-7b") == 0
+    text = (await api.get("/metrics")).text
+    assert "llm_api_ttft_seconds_bucket" in text
+
+
+async def test_metrics_label_rejections_with_reason_and_bounded_model(api):
+    r = await api.post("/v1/chat/completions", headers=A, json=chat(model="x" * 50))
+    assert r.status_code == 403
+    # 허용되지 않은 모델 이름은 레이블에 그대로 넣지 않는다(cardinality)
+    assert metric("llm_api_requests_total", tenant="team-a", model="other", status="403",
+                  reason="model_not_allowed") >= 1
+    r = await api.post("/v1/chat/completions", json=chat())
+    assert r.status_code == 401
+    assert metric("llm_api_requests_total", tenant="-", model="-", status="401", reason="missing_credential") >= 1
+
+
+async def test_one_trace_spans_api_and_engine(api):
+    spans_api.clear(), spans_engine.clear()
+    parent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"  # 게이트웨이가 보낸 것처럼
+    async with api.stream("POST", "/v1/chat/completions", headers=A | {"traceparent": parent},
+                          json=chat(stream=True)) as r:
+        await r.aread()
+        assert r.headers["x-trace-id"] == "0af7651916cd43dd8448eb211c80319c"
+    a = {s.name: s for s in spans_api.get_finished_spans()}
+    e = {s.name: s for s in spans_engine.get_finished_spans()}
+    assert {"POST /v1/chat/completions", "authenticate", "admit", "engine chat"} <= set(a)
+    assert {"engine /v1/chat/completions", "queue", "prefill", "decode"} <= set(e)
+    tid = int("0af7651916cd43dd8448eb211c80319c", 16)
+    assert all(s.context.trace_id == tid for s in [*a.values(), *e.values()])
+    # 부모-자식: 게이트웨이 → API 서버 span → 엔진 호출 span → 엔진의 서버 span
+    root = a["POST /v1/chat/completions"]
+    assert root.parent.span_id == int("b7ad6b7169203331", 16)
+    assert a["engine chat"].parent.span_id == root.context.span_id
+    assert e["engine /v1/chat/completions"].parent.span_id == a["engine chat"].context.span_id
+    assert root.attributes["gen_ai.usage.output_tokens"] == 8 and root.attributes["llm.ttft_ms"] >= 0
+    assert [ev.name for ev in a["engine chat"].events] == ["first_token"]
+
+
+async def test_rejected_request_still_has_a_trace(api):
+    spans_api.clear()
+    r = await api.post("/v1/chat/completions", headers=A, json=chat(model="nope"))
+    assert r.status_code == 403 and len(r.headers["x-trace-id"]) == 32
+    root = {s.name: s for s in spans_api.get_finished_spans()}["POST /v1/chat/completions"]
+    assert root.attributes["llm.reason"] == "model_not_allowed"

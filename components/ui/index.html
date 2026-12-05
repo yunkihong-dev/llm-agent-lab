@@ -260,6 +260,14 @@ function addMsg(kind, who, text = "") {
   return el;
 }
 function chip(label, value) { return `<span class="chip">${label} <b>${value}</b></span>`; }
+// 5단계: 응답 헤더 x-trace-id로 Grafana(Tempo)의 트레이스를 연다. 로컬 게이트웨이(:8443)→:3000, 클러스터(:9443)→:3001
+function traceChip(headers) {
+  const id = headers.get("x-trace-id");
+  if (!id) return "";
+  const panes = { a: { datasource: "tempo", queries: [{ refId: "A", queryType: "traceql", query: id }] } };
+  const base = `http://${location.hostname}:${location.port === "9443" ? 3001 : 3000}`;
+  return `<a class="chip" target="_blank" rel="noopener" style="text-decoration:none" title="이 요청이 게이트웨이·API·엔진에서 쓴 시간" href="${base}/explore?schemaVersion=1&panes=${encodeURIComponent(JSON.stringify(panes))}">트레이스 <b>↗</b></a>`;
+}
 
 async function send() {
   const text = $("input").value.trim();
@@ -277,13 +285,13 @@ async function send() {
     if (!r.ok) {
       el.className = "msg err"; history.pop();
       body.textContent = `${r.error.status} · ${r.error.source}에서 막음\n${r.error.msg}`;
-      el.insertAdjacentHTML("beforeend", `<div class="chips">${r.error.code ? chip("code", r.error.code) : ""}${r.headers.get("retry-after") ? chip("다시 시도", human(r.headers.get("retry-after")) + " 후") : ""}</div>`);
+      el.insertAdjacentHTML("beforeend", `<div class="chips">${r.error.code ? chip("code", r.error.code) : ""}${r.headers.get("retry-after") ? chip("다시 시도", human(r.headers.get("retry-after")) + " 후") : ""}${traceChip(r.headers)}</div>`);
     } else {
       history.push({ role: "assistant", content: answer });
       el.insertAdjacentHTML("beforeend", `<div class="chips">${
         chip("TTFT", ms(r.ttft) + "ms") + chip("TPOT", ms(r.tpot) + "ms") + chip("E2E", (r.e2e / 1000).toFixed(2) + "s") +
         chip("토큰", r.usage ? `${r.usage.prompt_tokens}→${r.usage.completion_tokens}` : r.chunks) +
-        chip("파드", r.pod || "-") + chip("id", (r.rid || "").slice(0, 8))}</div>`);
+        chip("파드", r.pod || "-") + chip("id", (r.rid || "").slice(0, 8)) + traceChip(r.headers)}</div>`);
     }
     loadUsage(r.headers);
   } catch (e) {

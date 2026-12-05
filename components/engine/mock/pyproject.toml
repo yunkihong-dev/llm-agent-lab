@@ -1,5 +1,11 @@
 [project]
 name = "mock-engine"
-version = "0.1.0"
+version = "0.2.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi>=0.115", "uvicorn[standard]>=0.30"]
+dependencies = [
+    "fastapi>=0.115",
+    "opentelemetry-exporter-otlp-proto-http>=1.46.1",
+    "opentelemetry-sdk>=1.46.1",
+    "prometheus-client>=0.26.0",
+    "uvicorn[standard]>=0.30",
+]

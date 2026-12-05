@@ -1,0 +1,9 @@
+# Grafana 대시보드 프로비저닝: 이 폴더의 JSON을 시작할 때 읽어 들인다(대시보드도 코드로 관리)
+apiVersion: 1
+providers:
+  - name: "LLM"
+    type: file
+    allowUiUpdates: true
+    options:
+      path: /etc/llm/dashboards
+      foldersFromFilesStructure: false

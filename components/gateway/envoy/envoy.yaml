@@ -59,7 +59,33 @@ static_resources:
           stream_idle_timeout: 120s       # 바이트가 120초 동안 하나도 안 오면 끊는다
           request_timeout: 30s            # 요청(본문 포함)을 다 받는 데 걸리는 시간 상한
           common_http_protocol_options: {idle_timeout: 300s}
+          # 트레이스의 시작점: 요청마다 trace를 만들고 traceparent 헤더를 API로 넘긴다 → 게이트웨이·API·엔진이 한 trace
+          tracing:
+            provider:
+              name: envoy.tracers.opentelemetry
+              typed_config:
+                "@type": type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig
+                grpc_service: {envoy_grpc: {cluster_name: otel}, timeout: 1s}
+                service_name: gateway
+            random_sampling: {value: 100}   # 학습용이라 전부 기록. 운영은 1~10% + 오류·느린 요청 위주(tail sampling)
           access_log:
+          # 같은 접근 로그를 수집기(OTLP)로도 보낸다 → Loki. 수집기가 없으면 버려질 뿐 요청에는 영향 없다
+          - name: envoy.access_loggers.open_telemetry
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig
+              log_name: gateway
+              grpc_service: {envoy_grpc: {cluster_name: otel}}
+              resource_attributes:
+                values:
+                - {key: service.name, value: {string_value: gateway}}
+              body: {string_value: "%REQ(:METHOD)% %REQ(:PATH)% %RESPONSE_CODE% %RESPONSE_FLAGS% %DURATION%ms"}
+              attributes:
+                values:
+                - {key: rid, value: {string_value: "%REQ(X-REQUEST-ID)%"}}
+                - {key: status, value: {string_value: "%RESPONSE_CODE%"}}
+                - {key: flags, value: {string_value: "%RESPONSE_FLAGS%"}}
+                - {key: path, value: {string_value: "%REQ(:PATH)%"}}
+                - {key: dur_ms, value: {string_value: "%DURATION%"}}
           - name: envoy.access_loggers.stdout
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
@@ -67,6 +93,7 @@ static_resources:
                 json_format:
                   ts: "%START_TIME%"
                   rid: "%REQ(X-REQUEST-ID)%"
+                  trace_id: "%TRACE_ID%"
                   client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
                   method: "%REQ(:METHOD)%"
                   path: "%REQ(:PATH)%"
@@ -161,6 +188,21 @@ static_resources:
       unhealthy_threshold: 2
       healthy_threshold: 1
       http_health_check: {path: /health}
+
+  # 관측 수집기(OTel Collector, OTLP gRPC). 로컬은 docker 네트워크의 별칭 obs, k8s는 Service obs
+  - name: otel
+    type: STRICT_DNS
+    dns_lookup_family: V4_ONLY
+    connect_timeout: 1s
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config: {http2_protocol_options: {}}
+    load_assignment:
+      cluster_name: otel
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: obs, port_value: 4317}}}
 
   - name: ui
     type: STRICT_DNS

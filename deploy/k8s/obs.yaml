@@ -1,0 +1,52 @@
+# 관측 스택(Grafana · Prometheus · Loki · Tempo · OTel Collector) — 학습용 올인원 1대.
+# 데이터는 파드 안(emptyDir)에만 있다 → 파드가 재시작하면 사라진다. 운영은 컴포넌트별로 나누고 객체 저장소(S3/MinIO)에 둔다.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: obs, namespace: llm, labels: {app: obs}}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: obs}}
+  template:
+    metadata:
+      labels: {app: obs}
+      annotations: {config-hash: "OBS_HASH"}
+    spec:
+      nodeSelector: {pool: cpu}
+      containers:
+      - name: lgtm
+        image: OBS_IMAGE
+        env:
+        - {name: OTELCOL_EXTRA_ARGS, value: "--config=file:/etc/llm/scrape.yaml"}
+        ports: [{containerPort: 3000}, {containerPort: 4317}, {containerPort: 4318}]
+        volumeMounts:
+        - {name: scrape, mountPath: /etc/llm/scrape.yaml, subPath: scrape.yaml, readOnly: true}
+        - {name: dashboards, mountPath: /etc/llm/dashboards, readOnly: true}
+        - {name: provider, mountPath: /otel-lgtm/grafana/conf/provisioning/dashboards/llm.yaml, subPath: dashboards.yaml, readOnly: true}
+        readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 3}
+        resources:
+          requests: {cpu: 200m, memory: 512Mi}
+          limits: {memory: 2Gi}
+      volumes:
+      - {name: scrape, configMap: {name: obs-scrape}}
+      - {name: dashboards, configMap: {name: obs-dashboards}}
+      - {name: provider, configMap: {name: obs-provider}}
+---
+# 클러스터 안에서만 보이는 수집 입구: api·engine은 OTLP/HTTP(4318), 게이트웨이(Envoy)는 OTLP/gRPC(4317)로 보낸다
+apiVersion: v1
+kind: Service
+metadata: {name: obs, namespace: llm}
+spec:
+  selector: {app: obs}
+  ports:
+  - {name: otlp-grpc, port: 4317}
+  - {name: otlp-http, port: 4318}
+---
+# Grafana만 밖으로 (k3d가 맥의 3001을 이 Service의 3000으로 연결). 수집 입구(4317/4318)는 밖에 내놓지 않는다
+apiVersion: v1
+kind: Service
+metadata: {name: grafana, namespace: llm}
+spec:
+  type: LoadBalancer
+  selector: {app: obs}
+  ports: [{name: http, port: 3000}]

@@ -1,0 +1,23 @@
+# OTel Collector 설정 덧붙임(k8s). 이미지의 기본 설정 위에 병합된다.
+# 기본 설정: OTLP(4317/4318)로 받은 트레이스 → Tempo, 로그 → Loki, 메트릭 → Prometheus
+# 여기서 더하는 것: 각 컴포넌트의 /metrics를 5초마다 긁어 오기(pull)
+receivers:
+  prometheus/llm:
+    config:
+      scrape_configs:
+      - job_name: api            # headless Service → DNS가 파드 IP를 전부 준다 → 파드마다 긁는다
+        scrape_interval: 5s
+        dns_sd_configs: [{names: ["api"], type: A, port: 8000, refresh_interval: 5s}]
+      - job_name: engine
+        scrape_interval: 5s
+        dns_sd_configs: [{names: ["engine-pods"], type: A, port: 8001, refresh_interval: 5s}]
+      - job_name: gateway        # Envoy admin의 Prometheus 형식 통계
+        scrape_interval: 5s
+        metrics_path: /stats/prometheus
+        static_configs: [{targets: ["gateway-admin:9901"]}]
+        metric_relabel_configs:  # Envoy는 통계가 수천 개다. 쓰는 것만 남긴다
+        - {source_labels: [__name__], regex: "envoy_(http_downstream_rq_xx|http_downstream_rq_time_.*|http_downstream_cx_active|cluster_upstream_rq_xx|cluster_upstream_rq_retry|cluster_membership_healthy|http_local_rate_limit_.*)", action: keep}
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp, prometheus/collector, prometheus/llm]

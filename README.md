@@ -10,12 +10,11 @@ tools/bench ─────────────┘  TTFT · TPOT · ITL · E
 
 ## 실행
 ```bash
-make up                      # 가짜 엔진(mock): 답은 항상 같음, 속도·인프라 실험용
+make up                      # (켜져 있으면 껐다가 다시 켬) 가짜 엔진(mock): 답은 항상 같음, 속도·인프라 실험용
 make up ENGINE=ollama        # 진짜 모델(Ollama gemma3:4b): 실제 답변 (Ollama 앱이 켜져 있어야 함)
 
-make ask Q="하늘은 왜 파래?"                 # mock일 때
-make ask ENGINE=ollama Q="하늘은 왜 파래?"   # ollama일 때 (up과 같은 ENGINE을 붙인다)
-make ask ENGINE=ollama MODEL=llama3.1:latest Q="..."   # 다른 모델 (api.yaml 허용 목록에 추가 필요)
+make ask Q="하늘은 왜 파래?"                 # 켜져 있는 엔진을 자동으로 사용
+make ask MODEL=llama3.1:latest Q="..."   # 다른 모델 (api.yaml 허용 목록에 추가 필요)
 
 make bench C=16 N=64         # 속도 측정 (ENGINE=ollama 붙이면 진짜 모델로)
 make token T=team-a          # JWT 발급

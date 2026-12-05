@@ -5,15 +5,16 @@ RUN := .run
 ENGINE ?= mock
 ifeq ($(ENGINE),ollama)
   ENGINE_URL := http://127.0.0.1:11434
-  MODEL ?= gemma3:4b
+  UP_MODEL := gemma3:4b
 else
   ENGINE_URL := http://127.0.0.1:8001
-  MODEL ?= mock-7b
+  UP_MODEL := mock-7b
 endif
+# ask/bench는 지금 켜져 있는 엔진의 모델을 자동으로 쓴다 (make up 때 기록). MODEL=... 로 덮어쓰기 가능
+MODEL ?= $(or $(shell cat $(RUN)/model 2>/dev/null),$(UP_MODEL))
 
-up:
+up: down   # 켜져 있던 게 있으면 끄고 새로 켠다
 	@mkdir -p $(RUN)
-	@! lsof -iTCP:8000 -sTCP:LISTEN >/dev/null || (echo "8000번 포트가 이미 사용 중이에요. 먼저 make down 하세요." && exit 1)
 ifeq ($(ENGINE),ollama)
 	@curl -sf localhost:11434/api/version >/dev/null || (echo "Ollama가 꺼져 있어요. Ollama 앱을 켜거나 'ollama serve'를 먼저 실행하세요." && exit 1)
 else
@@ -21,10 +22,11 @@ else
 endif
 	@cd components/api && (ENGINE_URL=$(ENGINE_URL) uv run uvicorn app.main:app --port 8000 --log-level warning > ../../$(RUN)/api.log 2>&1 & echo $$! > ../../$(RUN)/api.pid)
 	@curl -s --retry 30 --retry-connrefused --retry-delay 1 localhost:8000/health; echo
-	@echo "engine=$(ENGINE)  model=$(MODEL)"
+	@echo "$(UP_MODEL)" > $(RUN)/model
+	@echo "engine=$(ENGINE)  model=$(UP_MODEL)"
 
 down:
-	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; rm -f $(RUN)/*.pid
+	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; rm -f $(RUN)/*.pid $(RUN)/model
 	@for i in $$(seq 1 50); do lsof -iTCP:8000 -iTCP:8001 -sTCP:LISTEN >/dev/null || break; perl -e 'select(undef,undef,undef,0.1)'; done; echo stopped
 
 # 질문 한 번:  make ask Q="하늘은 왜 파래?"   (ENGINE=ollama 이면 MODEL 기본값이 gemma3:4b)

@@ -40,7 +40,7 @@ async def one(client, args, prompt):
                 continue
             data = line[6:]
             if data == "[DONE]":
-                break
+                continue  # 끊지 말고 서버가 스트림을 닫을 때까지 읽는다(게이트웨이 로그에 DC로 안 남게)
             choices = json.loads(data).get("choices") or []  # usage 전용 청크는 choices가 빈 배열
             if choices and choices[0].get("delta", {}).get("content"):
                 stamps.append(time.perf_counter())
@@ -62,13 +62,15 @@ async def main():
     ap.add_argument("--max-tokens", type=int, default=64)
     ap.add_argument("--prompt-chars", type=int, default=2000)
     ap.add_argument("--api-key", default=None)
+    ap.add_argument("--cacert", default=None, help="게이트웨이(HTTPS) 인증서를 서명한 CA 파일")
     args = ap.parse_args()
     args.headers = {"authorization": f"Bearer {args.api_key}"} if args.api_key else {}
 
     prompt = ("LLM 서빙 성능을 측정합니다. " * 200)[: args.prompt_chars]
     sem = asyncio.Semaphore(args.concurrency)
     limits = httpx.Limits(max_connections=args.concurrency * 2)
-    async with httpx.AsyncClient(base_url=args.url, timeout=300, limits=limits) as client:
+    async with httpx.AsyncClient(base_url=args.url, timeout=300, limits=limits,
+                                 verify=args.cacert or True) as client:
         async def run():
             async with sem:
                 return await one(client, args, prompt)

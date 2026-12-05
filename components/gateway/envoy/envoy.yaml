@@ -1,0 +1,142 @@
+# 게이트웨이(Envoy) — 클라이언트가 만나는 유일한 입구.
+#
+# 맡는 일 (테넌트를 모르는, "거친" 일들):
+#   TLS 종료 · HTTP→HTTPS 리다이렉트 · 경로 화이트리스트 · 요청 크기 제한
+#   전체 요청률 제한(API 보호용) · 타임아웃 · 동시 연결 상한 · request-id 발급 · 접근 로그
+# 맡지 않는 일 (API 몫): 누가 · 어떤 모델 · 토큰 몇 개 → 인증/인가/토큰 quota
+#
+# upstream(API) 주소는 컨테이너에서 맥의 8000번을 가리킨다. k3s로 가면 Service 이름으로 바뀐다.
+
+admin:
+  address: {socket_address: {address: 0.0.0.0, port_value: 9901}}   # 호스트에는 127.0.0.1로만 노출
+
+static_resources:
+  listeners:
+  # ---------- :8080 평문 → HTTPS로 돌려보내기 ----------
+  - name: http_redirect
+    address: {socket_address: {address: 0.0.0.0, port_value: 8080}}
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: redirect
+          route_config:
+            virtual_hosts:
+            - name: all
+              domains: ["*"]
+              routes:
+              - match: {prefix: "/"}
+                redirect: {https_redirect: true, port_redirect: 8443}
+          http_filters:
+          - name: envoy.filters.http.router
+            typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+
+  # ---------- :8443 HTTPS ----------
+  - name: https
+    address: {socket_address: {address: 0.0.0.0, port_value: 8443}}
+    filter_chains:
+    - transport_socket:
+        name: envoy.transport_sockets.tls
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+          common_tls_context:
+            tls_params: {tls_minimum_protocol_version: TLSv1_2}
+            alpn_protocols: ["h2", "http/1.1"]
+            tls_certificates:
+            - certificate_chain: {filename: /certs/server.crt}
+              private_key: {filename: /certs/server.key}
+      filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          stat_prefix: ingress
+          codec_type: AUTO
+          # 클라이언트가 보낸 x-request-id는 믿지 않고 게이트웨이가 새로 발급 → API·엔진 로그까지 같은 id
+          preserve_external_request_id: false
+          generate_request_id: true
+          use_remote_address: true
+          stream_idle_timeout: 120s       # 바이트가 120초 동안 하나도 안 오면 끊는다
+          request_timeout: 30s            # 요청(본문 포함)을 다 받는 데 걸리는 시간 상한
+          common_http_protocol_options: {idle_timeout: 300s}
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  ts: "%START_TIME%"
+                  rid: "%REQ(X-REQUEST-ID)%"
+                  client: "%DOWNSTREAM_REMOTE_ADDRESS_WITHOUT_PORT%"
+                  method: "%REQ(:METHOD)%"
+                  path: "%REQ(:PATH)%"
+                  proto: "%PROTOCOL%"
+                  status: "%RESPONSE_CODE%"
+                  flags: "%RESPONSE_FLAGS%"        # UF=upstream 연결 실패, RL=rate limited, UT=timeout ...
+                  bytes_in: "%BYTES_RECEIVED%"
+                  bytes_out: "%BYTES_SENT%"
+                  dur_ms: "%DURATION%"               # 전체(스트림 끝까지)
+                  upstream_ms: "%RESP(X-API-TIME-MS)%"
+                  # Authorization 헤더는 절대 로그에 남기지 않는다
+          route_config:
+            name: llm
+            # 내부에서만 의미 있는 헤더는 클라이언트가 보내도 지운다(스푸핑 방지)
+            request_headers_to_remove: ["x-tenant", "x-internal-user"]
+            response_headers_to_add:
+            - header: {key: strict-transport-security, value: "max-age=31536000"}
+            virtual_hosts:
+            - name: llm
+              domains: ["*"]
+              routes:
+              - match: {path: "/health"}
+                route: {cluster: api, timeout: 5s}
+              - match: {prefix: "/v1/"}
+                route:
+                  cluster: api
+                  timeout: 600s        # 응답 전체 상한(긴 스트림 대비). 0이면 무제한
+                  idle_timeout: 60s    # 스트림 중 60초간 토큰이 없으면 끊는다
+                  retry_policy:        # 연결 자체가 안 됐을 때만 재시도. 생성 도중 재시도는 금지(중복 과금)
+                    retry_on: "connect-failure,refused-stream"
+                    num_retries: 2
+              - match: {prefix: "/"}
+                direct_response: {status: 404, body: {inline_string: "not found\n"}}
+          http_filters:
+          # 1) 요청 본문 크기 제한 — 넘으면 413
+          - name: envoy.filters.http.buffer
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.buffer.v3.Buffer
+              max_request_bytes: 1048576
+          # 2) 전체 요청률 제한(게이트웨이 1대 기준 토큰 버킷) — API가 넘어지지 않게 하는 방파제
+          - name: envoy.filters.http.local_ratelimit
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit
+              stat_prefix: gw_rl
+              token_bucket: {max_tokens: 40, tokens_per_fill: 20, fill_interval: 1s}   # 초당 20, 버스트 40
+              filter_enabled: {default_value: {numerator: 100, denominator: HUNDRED}}
+              filter_enforced: {default_value: {numerator: 100, denominator: HUNDRED}}
+              response_headers_to_add:
+              - header: {key: x-ratelimit-source, value: gateway}
+              local_rate_limit_per_downstream_connection: false
+          - name: envoy.filters.http.router
+            typed_config: {"@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router}
+
+  clusters:
+  - name: api
+    type: STRICT_DNS
+    dns_lookup_family: V4_ONLY     # 도커 데스크톱의 host.docker.internal이 IPv6로 먼저 풀리면 연결 실패
+    connect_timeout: 2s
+    lb_policy: LEAST_REQUEST       # API를 여러 개 띄우면, 처리 중인 요청이 적은 쪽으로
+    load_assignment:
+      cluster_name: api
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: host.docker.internal, port_value: 8000}}}
+    circuit_breakers:              # API 한 덩어리에 동시에 걸 수 있는 상한. 넘으면 즉시 503 (overflow)
+      thresholds:
+      - {max_connections: 1024, max_pending_requests: 256, max_requests: 512, max_retries: 3}
+    health_checks:
+    - timeout: 2s
+      interval: 5s
+      unhealthy_threshold: 2
+      healthy_threshold: 1
+      http_health_check: {path: /health}

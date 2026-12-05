@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM Platform Console</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --panel:#fff; --line:#e4e7ec; --text:#1d2433; --sub:#667085; --faint:#98a2b3;
+    --accent:#3b5bdb; --accent-soft:#e8edff; --ok:#12b76a; --warn:#f79009; --bad:#e5484d;
+    --q:#c7d2fe; --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%}
+  body{font:14px/1.5 -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Pretendard", "Segoe UI", sans-serif;
+       color:var(--text); background:var(--bg); display:flex; flex-direction:column}
+  header{display:flex; align-items:center; gap:16px; padding:12px 20px; background:var(--panel); border-bottom:1px solid var(--line)}
+  header h1{font-size:15px; margin:0; font-weight:650; letter-spacing:-.01em}
+  .status{display:flex; align-items:center; gap:8px; color:var(--sub); font-size:13px}
+  .dot{width:8px; height:8px; border-radius:50%; background:var(--faint)}
+  .dot.ok{background:var(--ok)} .dot.bad{background:var(--bad)}
+  .tabs{margin-left:auto; display:flex; gap:4px; background:var(--bg); padding:3px; border-radius:8px}
+  .tabs button{border:0; background:none; padding:6px 14px; border-radius:6px; font:inherit; color:var(--sub); cursor:pointer}
+  .tabs button.on{background:var(--panel); color:var(--text); box-shadow:0 1px 2px rgba(16,24,40,.08)}
+  main{flex:1; display:grid; grid-template-columns:300px 1fr; min-height:0}
+  aside{border-right:1px solid var(--line); background:var(--panel); padding:18px; overflow:auto}
+  section.view{display:none; min-height:0} section.view.on{display:flex; flex-direction:column}
+  h2{font-size:12px; font-weight:600; color:var(--sub); text-transform:uppercase; letter-spacing:.04em; margin:22px 0 8px}
+  h2:first-child{margin-top:0}
+  label{display:block; font-size:13px; color:var(--sub); margin:10px 0 4px}
+  select,input,textarea{width:100%; font:inherit; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; background:#fff}
+  select:focus,input:focus,textarea:focus{outline:2px solid var(--accent-soft); border-color:var(--accent)}
+  .row{display:flex; gap:8px; align-items:center}
+  .row output{font-family:var(--mono); font-size:12px; color:var(--sub); min-width:36px; text-align:right}
+  input[type=range]{padding:0; border:0}
+  .hint{font-size:12px; color:var(--faint); margin-top:4px}
+  .card{border:1px solid var(--line); border-radius:10px; padding:12px; background:#fff}
+  .kv{display:flex; justify-content:space-between; font-size:13px; padding:3px 0}
+  .kv span:first-child{color:var(--sub)} .kv span:last-child{font-family:var(--mono); font-size:12px}
+  .bar{height:6px; background:var(--bg); border-radius:3px; overflow:hidden; margin:8px 0 4px}
+  .bar i{display:block; height:100%; background:var(--accent); width:0; transition:width .3s}
+  .bar i.res{background:var(--q)}
+  button.primary{background:var(--accent); color:#fff; border:0; border-radius:8px; padding:9px 16px; font:inherit; font-weight:600; cursor:pointer}
+  button.primary:disabled{opacity:.5; cursor:default}
+  button.ghost{background:none; border:1px solid var(--line); border-radius:8px; padding:8px 12px; font:inherit; color:var(--sub); cursor:pointer}
+
+  /* chat */
+  #log{flex:1; overflow:auto; padding:24px max(24px, calc(50% - 400px))}
+  .msg{margin:0 0 18px}
+  .msg .who{font-size:12px; color:var(--faint); margin-bottom:4px}
+  .msg .body{white-space:pre-wrap; word-break:break-word}
+  .msg.user .body{background:var(--accent-soft); display:inline-block; padding:8px 12px; border-radius:10px}
+  .msg.err .body{color:var(--bad)}
+  .chips{display:flex; flex-wrap:wrap; gap:6px; margin-top:8px}
+  .chip{font-family:var(--mono); font-size:11px; color:var(--sub); background:var(--bg); border:1px solid var(--line); padding:2px 7px; border-radius:999px}
+  .chip b{color:var(--text); font-weight:600}
+  .empty{color:var(--faint); text-align:center; margin-top:18vh}
+  .empty b{display:block; color:var(--sub); font-size:16px; margin-bottom:6px}
+  form.composer{display:flex; gap:8px; padding:14px max(24px, calc(50% - 400px)) 20px; border-top:1px solid var(--line); background:var(--panel)}
+  form.composer textarea{resize:none; height:44px}
+  form.composer button{white-space:nowrap; flex-shrink:0}
+  .caret::after{content:"▍"; color:var(--accent); animation:blink 1s steps(1) infinite}
+  @keyframes blink{50%{opacity:0}}
+
+  /* load test */
+  #load{padding:24px; overflow:auto; gap:16px}
+  .grid{display:grid; grid-template-columns:repeat(4, 1fr); gap:12px}
+  .stat{border:1px solid var(--line); background:#fff; border-radius:10px; padding:12px}
+  .stat .l{font-size:12px; color:var(--sub)} .stat .v{font-size:22px; font-weight:650; font-variant-numeric:tabular-nums}
+  .stat .v small{font-size:12px; color:var(--faint); font-weight:400; margin-left:4px}
+  table{border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; background:#fff; border:1px solid var(--line); border-radius:10px; overflow:hidden}
+  th,td{padding:8px 12px; text-align:right; border-bottom:1px solid var(--line); font-size:13px}
+  th:first-child,td:first-child{text-align:left} th{color:var(--sub); font-weight:500; background:#fafbfc}
+  tr:last-child td{border-bottom:0}
+  .controls{display:flex; gap:12px; align-items:flex-end; flex-wrap:wrap}
+  .controls > div{width:140px}
+  #gantt{background:#fff; border:1px solid var(--line); border-radius:10px; padding:12px}
+  .legend{display:flex; gap:14px; font-size:12px; color:var(--sub); margin-bottom:8px}
+  .legend i{display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:5px; vertical-align:-1px}
+  .note{font-size:13px; color:var(--sub); background:#fff; border:1px solid var(--line); border-left:3px solid var(--accent); border-radius:8px; padding:10px 14px}
+</style>
+</head>
+<body>
+<header>
+  <h1>LLM Platform Console</h1>
+  <div class="status"><span class="dot" id="dot"></span><span id="statusText">연결 확인 중…</span></div>
+  <div class="tabs">
+    <button class="on" data-tab="chat">대화</button>
+    <button data-tab="load">부하 실험</button>
+  </div>
+</header>
+
+<main>
+  <aside>
+    <h2>접속</h2>
+    <label for="who">누구로 요청할까</label>
+    <select id="who">
+      <option value="sk-dev-team-a">team-a (API 키)</option>
+      <option value="sk-dev-team-b">team-b (API 키 · 분당 5회)</option>
+      <option value="sk-dev-bench">bench (API 키 · 부하 테스트용)</option>
+      <option value="custom">직접 입력 (API 키 또는 JWT)</option>
+    </select>
+    <input id="custom" placeholder="sk-... 또는 eyJ..." style="display:none; margin-top:8px">
+    <label for="model">모델</label>
+    <select id="model"></select>
+    <div class="hint" id="modelHint"></div>
+    <label>최대 출력 토큰</label>
+    <div class="row"><input type="range" id="maxTokens" min="16" max="1024" step="16" value="256"><output id="maxOut">256</output></div>
+
+    <h2>오늘 사용량</h2>
+    <div class="card" id="usage">
+      <div class="kv"><span>팀</span><span id="uTenant">-</span></div>
+      <div class="bar"><i id="uBar"></i></div>
+      <div class="kv"><span>사용 / 한도</span><span id="uTokens">-</span></div>
+      <div class="kv"><span>예약 중</span><span id="uRes">-</span></div>
+      <div class="kv"><span>처리 중 요청</span><span id="uInflight">-</span></div>
+      <div class="kv"><span>남은 요청(분당)</span><span id="uRpm">-</span></div>
+      <div class="kv"><span>인증 방식</span><span id="uAuth">-</span></div>
+    </div>
+    <div class="hint">요청이 끝날 때마다 새로 읽어 옵니다.</div>
+  </aside>
+
+  <!-- 대화 -->
+  <section class="view on" id="chat">
+    <div id="log"><div class="empty" id="empty"><b>무엇이든 물어보세요</b>답변마다 첫 글자까지 걸린 시간(TTFT), 글자당 시간(TPOT), 처리한 파드가 표시됩니다.</div></div>
+    <form class="composer" id="composer">
+      <textarea id="input" placeholder="메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+      <button class="ghost" type="button" id="clear" title="대화 지우기">지우기</button>
+      <button class="primary" id="send">보내기</button>
+    </form>
+  </section>
+
+  <!-- 부하 실험 -->
+  <section class="view" id="load">
+    <div class="note">동시에 여러 요청을 보내 TTFT·TPOT가 어떻게 변하는지 봅니다. 아래 그림에서 한 줄이 요청 하나이고,
+      <b>연한 구간 = 첫 글자를 기다린 시간</b>(큐 대기 + prefill), <b>진한 구간 = 글자를 생성한 시간</b>입니다.
+      왼쪽에서 <b>bench</b>를 고르면 팀 한도에 걸리지 않습니다.</div>
+    <div class="controls">
+      <div><label>동시 요청 (C)</label><input type="number" id="lc" value="16" min="1" max="256"></div>
+      <div><label>전체 요청 (N)</label><input type="number" id="ln" value="48" min="1" max="512"></div>
+      <div><label>출력 토큰</label><input type="number" id="lt" value="64" min="1" max="1024"></div>
+      <div><label>프롬프트 글자 수</label><input type="number" id="lp" value="2000" min="1" max="100000"></div>
+      <button class="primary" id="run">실행</button>
+      <button class="ghost" id="stop" disabled>중지</button>
+      <span class="hint" id="progress"></span>
+    </div>
+    <div class="grid">
+      <div class="stat"><div class="l">성공 / 실패</div><div class="v" id="sOk">-</div></div>
+      <div class="stat"><div class="l">TTFT p50</div><div class="v" id="sTtft">-</div></div>
+      <div class="stat"><div class="l">TPOT p50</div><div class="v" id="sTpot">-</div></div>
+      <div class="stat"><div class="l">처리량</div><div class="v" id="sTput">-</div></div>
+    </div>
+    <table id="tbl"><thead><tr><th>지표 (ms)</th><th>평균</th><th>p50</th><th>p90</th><th>p99</th></tr></thead><tbody></tbody></table>
+    <div class="note" id="loadHint" style="display:none"></div>
+    <div id="gantt">
+      <div class="legend"><span><i style="background:var(--q)"></i>첫 글자 대기 (TTFT)</span><span><i style="background:var(--accent)"></i>생성 (decode)</span><span><i style="background:var(--bad)"></i>실패</span><span id="pods"></span></div>
+      <svg id="svg" width="100%" height="40"></svg>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const human = (sec) => { sec = +sec; if (sec < 60) return sec + "초"; if (sec < 3600) return Math.ceil(sec / 60) + "분"; return "약 " + Math.round(sec / 3600) + "시간"; };
+const ms = (x) => x == null || isNaN(x) ? "-" : x < 10 ? x.toFixed(1) : Math.round(x).toLocaleString();
+let history = [];
+
+// ---------- 공통 ----------
+function credential() { return $("who").value === "custom" ? $("custom").value.trim() : $("who").value; }
+function authHeaders() { return { authorization: "Bearer " + credential() }; }
+
+async function parseError(resp) {
+  const text = await resp.text();
+  let msg = text.trim(), code = "";
+  try { const j = JSON.parse(text); msg = j.error?.message || msg; code = j.error?.code || ""; } catch {}
+  const source = resp.headers.get("x-ratelimit-source") === "gateway" ? "게이트웨이"
+               : code ? "API" : "게이트웨이";
+  return { status: resp.status, msg, code, source };
+}
+
+async function health() {
+  try {
+    const r = await fetch("/health", { cache: "no-store" });
+    const j = await r.json();
+    const ok = r.ok;
+    $("dot").className = "dot " + (ok ? "ok" : "bad");
+    $("statusText").textContent = ok ? `연결됨 · 엔진 ${j.engine}` : `엔진 연결 안 됨 · ${j.engine}`;
+  } catch (e) {
+    $("dot").className = "dot bad"; $("statusText").textContent = "게이트웨이 연결 안 됨";
+  }
+}
+
+async function loadModels() {
+  const sel = $("model"), prev = sel.value;
+  sel.innerHTML = ""; $("modelHint").textContent = "";
+  const r = await fetch("/v1/models", { headers: authHeaders() });
+  if (!r.ok) { const e = await parseError(r); $("modelHint").textContent = `${e.status} ${e.msg}`; return; }
+  const ids = (await r.json()).data.map((m) => m.id);
+  for (const id of ids) sel.add(new Option(id, id));
+  if (ids.includes(prev)) sel.value = prev;
+  $("modelHint").textContent = "이 팀이 쓸 수 있는 모델만 보입니다.";
+}
+
+async function loadUsage(rlHeaders) {
+  const r = await fetch("/v1/usage", { headers: authHeaders() });
+  if (!r.ok) { $("uTenant").textContent = "인증 실패"; return; }
+  const u = await r.json();
+  $("uTenant").textContent = u.tenant;
+  $("uTokens").textContent = `${u.tokens_used.toLocaleString()} / ${u.tokens_per_day.toLocaleString()}`;
+  $("uRes").textContent = u.tokens_reserved.toLocaleString();
+  $("uInflight").textContent = u.inflight;
+  $("uAuth").textContent = `${u.auth} · ${u.subject}`;
+  $("uBar").style.width = Math.min(100, 100 * u.tokens_used / u.tokens_per_day) + "%";
+  if (rlHeaders?.get("x-ratelimit-limit-requests")) $("uRpm").textContent = `${rlHeaders.get("x-ratelimit-remaining-requests") ?? "-"} / ${rlHeaders.get("x-ratelimit-limit-requests") ?? "-"}`;
+}
+
+// 스트리밍 요청 하나. onToken(text)로 글자를 흘려 주고, 끝나면 측정값을 돌려준다.
+async function streamChat(body, { onToken, signal } = {}) {
+  const t0 = performance.now();
+  const resp = await fetch("/v1/chat/completions", {
+    method: "POST", signal,
+    headers: { ...authHeaders(), "content-type": "application/json" },
+    body: JSON.stringify({ ...body, stream: true }),
+  });
+  if (!resp.ok) return { ok: false, t0, tEnd: performance.now(), error: await parseError(resp), headers: resp.headers };
+  const reader = resp.body.getReader(), dec = new TextDecoder();
+  let buf = "", first = null, last = null, chunks = 0, usage = null;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    const lines = buf.split("\n"); buf = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
+      const d = JSON.parse(line.slice(6));
+      if (d.usage) usage = d.usage;
+      const text = d.choices?.[0]?.delta?.content;
+      if (text) { const now = performance.now(); first ??= now; last = now; chunks++; onToken?.(text); }
+    }
+  }
+  const tEnd = performance.now();
+  return {
+    ok: true, t0, tEnd, headers: resp.headers, usage, chunks,
+    ttft: first && first - t0, e2e: tEnd - t0,
+    tpot: chunks > 1 ? (last - first) / (chunks - 1) : null,
+    tFirst: first, pod: resp.headers.get("x-served-by"), rid: resp.headers.get("x-request-id"),
+  };
+}
+
+// ---------- 대화 ----------
+let abort = null;
+function addMsg(kind, who, text = "") {
+  $("empty")?.remove();
+  const el = document.createElement("div");
+  el.className = "msg " + kind;
+  el.innerHTML = `<div class="who"></div><div class="body"></div>`;
+  el.querySelector(".who").textContent = who;
+  el.querySelector(".body").textContent = text;
+  $("log").appendChild(el); $("log").scrollTop = 1e9;
+  return el;
+}
+function chip(label, value) { return `<span class="chip">${label} <b>${value}</b></span>`; }
+
+async function send() {
+  const text = $("input").value.trim();
+  if (!text || abort) return;
+  $("input").value = "";
+  addMsg("user", "나", text);
+  history.push({ role: "user", content: text });
+  const el = addMsg("bot", $("model").value || "모델"), body = el.querySelector(".body");
+  body.classList.add("caret");
+  abort = new AbortController(); $("send").textContent = "중지";
+  let answer = "";
+  try {
+    const r = await streamChat({ model: $("model").value, max_tokens: +$("maxTokens").value, messages: history },
+      { signal: abort.signal, onToken: (t) => { answer += t; body.textContent = answer; $("log").scrollTop = 1e9; } });
+    if (!r.ok) {
+      el.className = "msg err"; history.pop();
+      body.textContent = `${r.error.status} · ${r.error.source}에서 막음\n${r.error.msg}`;
+      el.insertAdjacentHTML("beforeend", `<div class="chips">${r.error.code ? chip("code", r.error.code) : ""}${r.headers.get("retry-after") ? chip("다시 시도", human(r.headers.get("retry-after")) + " 후") : ""}</div>`);
+    } else {
+      history.push({ role: "assistant", content: answer });
+      el.insertAdjacentHTML("beforeend", `<div class="chips">${
+        chip("TTFT", ms(r.ttft) + "ms") + chip("TPOT", ms(r.tpot) + "ms") + chip("E2E", (r.e2e / 1000).toFixed(2) + "s") +
+        chip("토큰", r.usage ? `${r.usage.prompt_tokens}→${r.usage.completion_tokens}` : r.chunks) +
+        chip("파드", r.pod || "-") + chip("id", (r.rid || "").slice(0, 8))}</div>`);
+    }
+    loadUsage(r.headers);
+  } catch (e) {
+    if (e.name !== "AbortError") { el.className = "msg err"; body.textContent = String(e); }
+    else el.insertAdjacentHTML("beforeend", `<div class="chips">${chip("상태", "중지함")}</div>`);
+    if (answer) history.push({ role: "assistant", content: answer }); else history.pop();
+  } finally {
+    body.classList.remove("caret"); abort = null; $("send").textContent = "보내기"; $("log").scrollTop = 1e9;
+  }
+}
+
+$("composer").addEventListener("submit", (e) => { e.preventDefault(); abort ? abort.abort() : send(); });
+$("input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+});
+$("clear").onclick = () => { history = []; $("log").innerHTML = ""; };
+
+// ---------- 부하 실험 ----------
+let loadAbort = null;
+const pct = (xs, p) => { if (!xs.length) return NaN; const s = [...xs].sort((a, b) => a - b), k = (s.length - 1) * p / 100, f = Math.floor(k), c = Math.min(f + 1, s.length - 1); return s[f] + (s[c] - s[f]) * (k - f); };
+const mean = (xs) => xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : NaN;
+
+function drawLoad(results, tStart, n) {
+  const ok = results.filter((r) => r && r.ok), bad = results.filter((r) => r && !r.ok);
+  const tEnd = Math.max(tStart + 1, ...results.filter(Boolean).map((r) => r.tEnd ?? performance.now()));
+  $("sOk").innerHTML = `${ok.length}<small>/ ${bad.length} 실패</small>`;
+  const ttft = ok.map((r) => r.ttft), tpot = ok.map((r) => r.tpot).filter((x) => x != null), e2e = ok.map((r) => r.e2e);
+  $("sTtft").innerHTML = `${ms(pct(ttft, 50))}<small>ms</small>`;
+  $("sTpot").innerHTML = `${ms(pct(tpot, 50))}<small>ms</small>`;
+  const toks = ok.reduce((a, r) => a + (r.usage?.completion_tokens ?? r.chunks), 0);
+  $("sTput").innerHTML = `${(toks / ((tEnd - tStart) / 1000)).toFixed(0)}<small>tok/s</small>`;
+  $("tbl").tBodies[0].innerHTML = [["TTFT", ttft], ["TPOT", tpot], ["E2E", e2e]].map(([k, xs]) =>
+    `<tr><td>${k}</td><td>${ms(mean(xs))}</td><td>${ms(pct(xs, 50))}</td><td>${ms(pct(xs, 90))}</td><td>${ms(pct(xs, 99))}</td></tr>`).join("");
+  const pods = {}; ok.forEach((r) => pods[r.pod] = (pods[r.pod] || 0) + 1);
+  const errs = {}; bad.forEach((r) => { const k = `${r.error.status} ${r.error.source}`; errs[k] = (errs[k] || 0) + 1; });
+  $("pods").textContent = "처리한 파드: " + (Object.entries(pods).map(([p, c]) => `${p.split("-").pop()}×${c}`).join(", ") || "-")
+    + (bad.length ? " · 실패: " + Object.entries(errs).map(([k, c]) => `${k}×${c}`).join(", ") : "");
+
+  const gw = bad.filter((r) => r.error.source === "게이트웨이" && r.error.status === 429).length;
+  const api429 = bad.filter((r) => r.error.source === "API" && r.error.status === 429).length;
+  const hint = [];
+  if (gw) hint.push(`<b>${gw}개</b>는 게이트웨이의 전체 요청률 제한(초당 20개, 순간 최대 40개)에 걸렸어요. API가 넘어지지 않게 막는 방파제예요. 동시 요청을 줄여 보세요.`);
+  if (api429) hint.push(`<b>${api429}개</b>는 API의 팀 한도(분당 요청 수·동시 요청 수·하루 토큰)에 걸렸어요. 왼쪽에서 bench를 고르면 한도가 넉넉해요.`);
+  $("loadHint").innerHTML = hint.join("<br>"); $("loadHint").style.display = hint.length ? "block" : "none";
+
+  // 요청별 타임라인
+  const svg = $("svg"), W = svg.clientWidth || 800, rowH = Math.max(2, Math.min(10, 360 / n)), H = n * rowH + 24;
+  svg.setAttribute("height", H);
+  const x = (t) => 40 + (W - 50) * (t - tStart) / (tEnd - tStart);
+  let out = "";
+  results.forEach((r, i) => {
+    if (!r) return;
+    const y = i * rowH, h = Math.max(1, rowH - 1), now = performance.now();
+    if (!r.ok && r.error) { out += `<rect x="${x(r.t0)}" y="${y}" width="${Math.max(2, x(r.tEnd) - x(r.t0))}" height="${h}" fill="var(--bad)"/>`; return; }
+    const first = r.tFirst ?? (r.tEnd ? null : now), end = r.tEnd ?? now;
+    out += `<rect x="${x(r.t0)}" y="${y}" width="${Math.max(1, x(first ?? end) - x(r.t0))}" height="${h}" fill="var(--q)"/>`;
+    if (first) out += `<rect x="${x(first)}" y="${y}" width="${Math.max(1, x(end) - x(first))}" height="${h}" fill="var(--accent)"/>`;
+  });
+  const secs = (tEnd - tStart) / 1000, step = secs > 20 ? 5 : secs > 8 ? 2 : 1;
+  for (let s = 0; s <= secs; s += step) out += `<text x="${x(tStart + s * 1000)}" y="${H - 6}" font-size="10" fill="var(--faint)" text-anchor="middle">${s}s</text>`;
+  svg.innerHTML = out;
+}
+
+async function runLoad() {
+  const C = +$("lc").value, N = +$("ln").value, maxTokens = +$("lt").value;
+  const prompt = "LLM 서빙 성능을 측정합니다. ".repeat(Math.ceil(+$("lp").value / 16) + 1).slice(0, +$("lp").value);
+  const model = $("model").value;
+  const results = new Array(N).fill(null);
+  loadAbort = new AbortController();
+  $("run").disabled = true; $("stop").disabled = false;
+  const tStart = performance.now();
+  let next = 0, done = 0;
+  const timer = setInterval(() => drawLoad(results, tStart, N), 200);
+  async function worker() {
+    while (next < N && !loadAbort.signal.aborted) {
+      const i = next++;
+      const live = { ok: true, t0: performance.now() };
+      results[i] = live;
+      try {
+        const r = await streamChat({ model, max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] },
+          { signal: loadAbort.signal, onToken: () => { live.tFirst ??= performance.now(); } });
+        results[i] = r;
+      } catch (e) {
+        results[i] = { ok: false, t0: live.t0, tEnd: performance.now(), error: { status: e.name === "AbortError" ? "중지" : "네트워크", source: "", msg: String(e) } };
+      }
+      done++; $("progress").textContent = `${done} / ${N}`;
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(C, N) }, worker));
+  clearInterval(timer); drawLoad(results, tStart, N);
+  $("run").disabled = false; $("stop").disabled = true; loadAbort = null;
+  loadUsage();
+}
+$("run").onclick = runLoad;
+$("stop").onclick = () => loadAbort?.abort();
+
+// ---------- 초기화 ----------
+document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
+  document.querySelectorAll(".tabs button").forEach((x) => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".view").forEach((v) => v.classList.toggle("on", v.id === b.dataset.tab));
+});
+$("maxTokens").oninput = () => $("maxOut").textContent = $("maxTokens").value;
+$("who").onchange = () => { $("custom").style.display = $("who").value === "custom" ? "block" : "none"; refresh(); };
+$("custom").onchange = refresh;
+function refresh() { $("uRpm").textContent = "- / -"; loadModels(); loadUsage(); }
+health(); setInterval(health, 5000); refresh();
+</script>
+</body>
+</html>

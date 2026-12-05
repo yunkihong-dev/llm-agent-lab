@@ -8,6 +8,13 @@ client ──HTTP/SSE──▶ api (FastAPI :8000) ──▶ engine (mock :8001 
 tools/bench ─────────────┘  TTFT · TPOT · ITL · E2E 측정
 ```
 
+## 웹 UI
+`make up` 또는 `make k8s-up` 다음 브라우저에서 엽니다. `make ui`를 쓰면 바로 열립니다. 클러스터는 `make ui K8S=1`입니다.
+- 로컬: https://localhost:8443/ · 클러스터: https://localhost:9443/
+- 로컬 개발용 인증서라 처음에는 "안전하지 않음" 경고가 뜹니다. **고급 → localhost(으)로 이동**을 누르거나, `make trust-ca`로 맥 키체인에 CA를 한 번 등록하면 됩니다.
+- **대화** 탭: 팀(API 키)과 모델을 골라 대화합니다. 답변마다 TTFT·TPOT·E2E·토큰 수·처리한 파드·request-id가 표시됩니다.
+- **부하 실험** 탭: 동시 요청 수(C)와 전체 요청 수(N)를 정해 보내면 p50/p90/p99와 처리량이 나옵니다. 요청마다 "첫 글자 대기 / 생성" 구간이 타임라인으로 그려집니다.
+
 ## 실행
 ```bash
 make up                      # (켜져 있으면 껐다가 다시 켬) 가짜 엔진(mock): 답은 항상 같음, 속도·인프라 실험용

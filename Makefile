@@ -39,20 +39,22 @@ ifeq ($(ENGINE),ollama)
 else
 	@cd components/engine/mock && (uv run uvicorn server:app --port 8001 --log-level warning > ../../../$(RUN)/engine.log 2>&1 & echo $$! > ../../../$(RUN)/engine.pid)
 endif
+	@(python3 -m http.server 8090 --bind 0.0.0.0 --directory components/ui > $(RUN)/ui.log 2>&1 & echo $$! > $(RUN)/ui.pid)
 	@cd components/api && (ENGINE_URL=$(ENGINE_URL) uv run uvicorn app.main:app --port 8000 --log-level warning > ../../$(RUN)/api.log 2>&1 & echo $$! > ../../$(RUN)/api.pid)
 	@curl -s --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null localhost:8000/health
 	@components/gateway/mkcert.sh >/dev/null
-	@docker run -d --name $(GW_NAME) --add-host api:host-gateway -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
+	@docker run -d --name $(GW_NAME) --add-host api:host-gateway --add-host ui:host-gateway -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
 	  -v $(CURDIR)/components/gateway/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro \
 	  -v $(CURDIR)/components/gateway/certs:/certs:ro $(ENVOY_IMAGE) >/dev/null
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:8443/health; echo
 	@echo "$(UP_MODEL)" > $(RUN)/model
 	@echo "engine=$(ENGINE)  model=$(UP_MODEL)"
+	@echo "UI: https://localhost:8443/"
 
 down:
 	@-docker rm -f $(GW_NAME) >/dev/null 2>&1
-	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; rm -f $(RUN)/*.pid $(RUN)/model
-	@for i in $$(seq 1 50); do lsof -iTCP:8000 -iTCP:8001 -sTCP:LISTEN >/dev/null || break; perl -e 'select(undef,undef,undef,0.1)'; done; echo stopped
+	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; pkill -f "http.server 8090"; rm -f $(RUN)/*.pid $(RUN)/model
+	@for i in $$(seq 1 50); do lsof -iTCP:8000 -iTCP:8001 -iTCP:8090 -sTCP:LISTEN >/dev/null || break; perl -e 'select(undef,undef,undef,0.1)'; done; echo stopped
 
 # 질문 한 번:  make ask Q="하늘은 왜 파래?"   (ENGINE=ollama 이면 MODEL 기본값이 gemma3:4b)
 ask:
@@ -109,14 +111,16 @@ k8s-deploy:
 	@$(K) create configmap api-config --from-file=api.yaml=components/api/config/api.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@sed 's/port_redirect: 8443/port_redirect: 9443/' components/gateway/envoy/envoy.yaml > $(RUN)/envoy-k8s.yaml
 	@$(K) create configmap envoy-config --from-file=envoy.yaml=$(RUN)/envoy-k8s.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@$(K) create configmap ui-files --from-file=index.html=components/ui/index.html --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@$(K) create secret tls gateway-tls --cert=components/gateway/certs/server.crt --key=components/gateway/certs/server.key --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
-	@for f in redis engine api gateway; do \
-	  h=$$(cat components/api/config/api.yaml $(RUN)/envoy-k8s.yaml | shasum | cut -c1-12); \
+	@for f in redis engine api ui gateway; do \
+	  h=$$(cat components/api/config/api.yaml $(RUN)/envoy-k8s.yaml components/ui/index.html | shasum | cut -c1-12); \
 	  sed -e "s|CONFIG_HASH|$$h|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" deploy/k8s/$$f.yaml \
 	  | kubectl --context k3d-$(CLUSTER) apply -f - | sed 's/^/  /'; done
-	@for d in redis engine api gateway; do $(K) rollout status deploy/$$d --timeout=180s | tail -1; done
+	@for d in redis engine api ui gateway; do $(K) rollout status deploy/$$d --timeout=180s | tail -1; done
 	@echo mock-7b > $(RUN)/k8s-model
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:9443/health; echo
+	@echo "UI: https://localhost:9443/"
 
 k8s-engine:
 ifeq ($(ENGINE),ollama)
@@ -127,6 +131,14 @@ endif
 	@$(K) rollout status deploy/api --timeout=180s | tail -1
 	@curl -s --cacert $(CA) https://localhost:9443/health; echo
 
+# 브라우저가 로컬 CA를 믿게 하기 (맥 로그인 키체인에 추가, 암호 창이 뜸). 안 하면 "안전하지 않음" 경고를 넘겨야 함
+trust-ca:
+	@components/gateway/mkcert.sh >/dev/null
+	@security add-trusted-cert -r trustRoot -k $$HOME/Library/Keychains/login.keychain-db $(CA) && echo "CA trusted. 브라우저를 새로고침하세요."
+
+ui:
+	@open "$(if $(filter 1,$(K8S)),https://localhost:9443/,https://localhost:8443/)"
+
 k8s-status:
 	@kubectl --context k3d-$(CLUSTER) get nodes -L pool
 	@echo; $(K) get pods -o wide
@@ -134,4 +146,4 @@ k8s-status:
 k8s-down:
 	@k3d cluster delete $(CLUSTER)
 
-.PHONY: up down ask bench token test gw-logs gw-stats k8s-up k8s-cluster k8s-images k8s-deploy k8s-engine k8s-status k8s-down
+.PHONY: trust-ca ui up down ask bench token test gw-logs gw-stats k8s-up k8s-cluster k8s-images k8s-deploy k8s-engine k8s-status k8s-down

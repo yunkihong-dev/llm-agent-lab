@@ -1,0 +1,31 @@
+# 웹 UI — 정적 파일 하나(index.html)를 nginx로 제공. 파일은 ConfigMap(ui-files)으로 넣는다
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ui, namespace: llm, labels: {app: ui}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: ui}}
+  template:
+    metadata:
+      labels: {app: ui}
+      annotations: {config-hash: "CONFIG_HASH"}
+    spec:
+      nodeSelector: {pool: cpu}
+      containers:
+      - name: nginx
+        image: nginxinc/nginx-unprivileged:1.27-alpine   # root 없이 8080에서 동작하는 nginx
+        ports: [{containerPort: 8080}]
+        volumeMounts: [{name: files, mountPath: /usr/share/nginx/html, readOnly: true}]
+        readinessProbe: {httpGet: {path: /, port: 8080}, periodSeconds: 5}
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {memory: 64Mi}
+      volumes:
+      - {name: files, configMap: {name: ui-files}}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ui, namespace: llm}
+spec:
+  selector: {app: ui}
+  ports: [{port: 8090, targetPort: 8080}]

@@ -106,6 +106,11 @@ static_resources:
                     - name: envoy.retry_host_predicates.previous_hosts
                       typed_config: {"@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate}
                     host_selection_retry_max_attempts: 5
+              # 웹 UI(정적 파일). API와 같은 주소에서 제공 → 브라우저 CORS 문제 없음
+              - match: {path: "/"}
+                route: {cluster: ui, timeout: 5s}
+              - match: {path: "/index.html"}
+                route: {cluster: ui, timeout: 5s}
               - match: {prefix: "/"}
                 direct_response: {status: 404, body: {inline_string: "not found\n"}}
           http_filters:
@@ -156,3 +161,13 @@ static_resources:
       unhealthy_threshold: 2
       healthy_threshold: 1
       http_health_check: {path: /health}
+
+  - name: ui
+    type: STRICT_DNS
+    dns_lookup_family: V4_ONLY
+    connect_timeout: 2s
+    load_assignment:
+      cluster_name: ui
+      endpoints:
+      - lb_endpoints:
+        - endpoint: {address: {socket_address: {address: ui, port_value: 8090}}}

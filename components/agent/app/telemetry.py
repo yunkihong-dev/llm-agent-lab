@@ -27,6 +27,7 @@ RUN_SECONDS = Histogram("llm_agent_run_seconds", "실행 1회의 전체 시간",
 RUN_PROMPT_TOKENS = Histogram("llm_agent_run_prompt_tokens", "실행 1회가 쓴 프롬프트 토큰 합(스텝마다 대화 전체를 다시 보낸다)",
                               ["model"], buckets=(100, 250, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000))
 TOOL_CALLS = Counter("llm_agent_tool_calls_total", "툴 호출 수", ["tool", "result"])
+RESCUED = Counter("llm_agent_rescued_tool_calls_total", "글(content)로 새어 나온 것을 툴 콜로 구제한 수", ["model"])
 TOOL_SECONDS = Histogram("llm_agent_tool_seconds", "툴 1회 호출 시간", ["tool"],
                          buckets=(.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 15, 30))
 

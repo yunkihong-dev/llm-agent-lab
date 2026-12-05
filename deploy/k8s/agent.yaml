@@ -1,0 +1,49 @@
+# 에이전트 런타임 — CPU 노드풀, 2대. 실행(run)의 상태는 요청 하나 안에서만 살므로(대화·툴 결과는 메모리에)
+# 파드 사이에 공유할 것이 없다. 한도·정산은 스텝마다 부르는 API가(Redis로) 한다.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: agent, namespace: llm, labels: {app: agent}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: agent}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata: {labels: {app: agent}}
+    spec:
+      nodeSelector: {pool: cpu}
+      # 종료 순서는 API와 같다: 엔드포인트에서 빠짐 + preStop 15초 → SIGTERM → 진행 중인 run(최대 120초)을 마저 끝냄.
+      # run은 재시도할 수 없다(툴이 이미 실행됐을 수 있다). 그래서 "끊지 않고 끝까지"가 API보다 더 중요하다.
+      terminationGracePeriodSeconds: 170
+      containers:
+      - name: agent
+        image: llm-agent:0.1.0   # 태그는 Makefile이 pyproject 버전으로 바꾼다
+        ports: [{containerPort: 8003}]
+        env:
+        - {name: API_URL, value: "http://api:8000"}                      # 모델 호출은 전부 플랫폼 API를 거친다
+        - {name: MCP_SERVERS, value: "platform=http://tools:8002/mcp"}   # 툴 서버를 더 붙이려면 ",이름=주소"를 덧붙인다
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://obs:4318"}
+        - {name: AGENT_VERSION, value: "0.1.0"}
+        lifecycle:
+          preStop: {exec: {command: ["python", "-c", "import time; time.sleep(15)"]}}
+        livenessProbe: {httpGet: {path: /livez, port: 8003}, periodSeconds: 10, failureThreshold: 3}
+        # readyz는 툴 서버가 죽어 있어도 200이다(툴 없이도 답할 수 있다) → 툴 서버 장애가 에이전트 전체를 내리지 않는다
+        readinessProbe: {httpGet: {path: /readyz, port: 8003}, periodSeconds: 3, failureThreshold: 2, timeoutSeconds: 6}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 512Mi}
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+---
+# headless: Envoy가 파드마다 LEAST_REQUEST로 고르고, 수집기가 파드마다 /metrics를 긁는다
+apiVersion: v1
+kind: Service
+metadata: {name: agent, namespace: llm}
+spec:
+  clusterIP: None
+  selector: {app: agent}
+  ports: [{port: 8003}]

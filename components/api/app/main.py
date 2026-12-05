@@ -29,7 +29,7 @@ DEFAULT_CONFIG = pathlib.Path(__file__).resolve().parents[1] / "config" / "api.y
 
 def load_config(path=None) -> dict:
     path = pathlib.Path(path or os.getenv("API_CONFIG", DEFAULT_CONFIG))
-    cfg = yaml.safe_load(path.read_text())
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     j = cfg.get("jwt") or {}
     if j.get("jwks_file"):  # 상대경로는 설정 파일 위치 기준
         j["jwks_file"] = str((path.parent / j["jwks_file"]).resolve())

@@ -29,7 +29,7 @@ DEFAULT_CONFIG = pathlib.Path(__file__).resolve().parents[1] / "config" / "agent
 
 
 def load_config(path=None) -> dict:
-    cfg = yaml.safe_load(pathlib.Path(path or os.getenv("AGENT_CONFIG", DEFAULT_CONFIG)).read_text())
+    cfg = yaml.safe_load(pathlib.Path(path or os.getenv("AGENT_CONFIG", DEFAULT_CONFIG)).read_text(encoding="utf-8"))
     cfg["api_url"] = os.getenv("API_URL", cfg["api_url"])
     # MCP_SERVERS="platform=http://tools:8002/mcp,other=http://..." 로 배포 환경마다 주소를 바꾼다
     if os.getenv("MCP_SERVERS"):
@@ -107,6 +107,8 @@ def create_app(cfg: dict | None = None, api: httpx.AsyncClient | None = None, re
         req = await request.json()
         if not (req.get("input") or req.get("messages")):
             return error(400, "input 또는 messages가 필요합니다", "missing_input")
+        if req.get("profile") and req["profile"] not in (cfg.get("profiles") or {}):
+            return error(400, f"모르는 profile: {req['profile']!r}. 있는 것: {', '.join(cfg.get('profiles') or {}) or '없음'}", "unknown_profile")
         if req.get("model") not in me["models"]:   # 스트림을 열기 전에 걸러서 깔끔한 403을 준다(API도 스텝마다 다시 확인한다)
             return error(403, f"tenant '{me['tenant']}' may not use model '{req.get('model')}'", "model_not_allowed")
         run = Run(api=api, registry=registry, cfg=cfg, auth=auth, me=me, req=req,

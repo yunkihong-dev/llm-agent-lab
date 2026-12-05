@@ -21,7 +21,8 @@ for raw in sys.stdin:
     elif t == "step.started":
         print(f"{B}── 스텝 {e['step']}{X}" + (f" {Y}(스텝 상한: 툴 없이 답하게 함){X}" if e.get("forced_final") else ""))
     elif t == "tool.started":
-        print(f"   {Y}→ 툴{X} {e['name']}({e['arguments']})")
+        a = e["arguments"].replace("\\n", "⏎")
+        print(f"   {Y}→ 툴{X} {e['name']}({a[:300]}{'…' if len(a) > 300 else ''})")
     elif t == "tool.finished":
         color = G if e["result"] == "ok" else R
         out = e["output"].replace("\n", " ")
@@ -32,6 +33,8 @@ for raw in sys.stdin:
             writing = True
         sys.stdout.write(e["text"])
         sys.stdout.flush()
+    elif t == "message.retracted":
+        print(f"   {Y}↑ 답이 아니라 글로 새어 나온 툴 콜 {e['calls']}개 → 툴 콜로 구제{X}")
     elif t == "step.finished":
         print(f"   {DIM}모델 {e['llm_ms']:.0f}ms (TTFT {e['ttft_ms']}ms) · 프롬프트 {e['prompt_tokens']} → 생성 {e['completion_tokens']} 토큰{X}")
     elif t == "run.finished":

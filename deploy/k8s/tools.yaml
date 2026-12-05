@@ -1,0 +1,36 @@
+# MCP 툴 서버(platform) — 에이전트만 부른다. 게이트웨이에는 라우트가 없어 클러스터 밖에서는 닿지 않는다.
+# stateless(세션 없음)라 여러 대로 늘려도 아무 파드나 받는다 → 평범한 ClusterIP Service면 된다.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: tools, namespace: llm, labels: {app: tools}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: tools}}
+  template:
+    metadata: {labels: {app: tools}}
+    spec:
+      nodeSelector: {pool: cpu}
+      containers:
+      - name: tools
+        image: platform-tools:0.1.0   # 태그는 Makefile이 pyproject 버전으로 바꾼다
+        ports: [{containerPort: 8002}]
+        env:
+        - {name: PROM_URL, value: "http://obs:9090"}   # latency / request_stats / engine_load 가 읽는 메트릭 저장소
+        # MCP 엔드포인트(/mcp)는 POST(JSON-RPC)만 받는다 → HTTP GET 프로브 대신 포트가 열렸는지만 본다
+        readinessProbe: {tcpSocket: {port: 8002}, periodSeconds: 3}
+        livenessProbe: {tcpSocket: {port: 8002}, periodSeconds: 10, failureThreshold: 3}
+        resources:
+          requests: {cpu: 50m, memory: 96Mi}
+          limits: {memory: 256Mi}
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tools, namespace: llm}
+spec:
+  selector: {app: tools}
+  ports: [{port: 8002}]

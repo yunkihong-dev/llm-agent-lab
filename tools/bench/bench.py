@@ -41,8 +41,8 @@ async def one(client, args, prompt):
             data = line[6:]
             if data == "[DONE]":
                 break
-            delta = json.loads(data)["choices"][0]["delta"]
-            if delta.get("content"):
+            choices = json.loads(data).get("choices") or []  # usage 전용 청크는 choices가 빈 배열
+            if choices and choices[0].get("delta", {}).get("content"):
                 stamps.append(time.perf_counter())
     if not stamps:
         return {"error": "no tokens"}

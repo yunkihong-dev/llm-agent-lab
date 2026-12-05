@@ -105,7 +105,7 @@ async def test_model_not_allowed_403(api):
 
 async def test_models_list_is_per_tenant(api):
     ids = lambda r: sorted(m["id"] for m in r.json()["data"])
-    assert ids(await api.get("/v1/models", headers=A)) == ["mock-7b"]
+    assert ids(await api.get("/v1/models", headers=A)) == ["gemma3:4b", "mock-7b"]
     assert ids(await api.get("/v1/models", headers=B)) == ["mock-70b", "mock-7b"]
 
 

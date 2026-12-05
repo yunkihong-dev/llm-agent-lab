@@ -5,7 +5,7 @@ default_max_tokens: 256
 # 인가·한도의 단위는 "테넌트"(팀/서비스). 키나 토큰은 결국 테넌트 하나로 귀결된다.
 tenants:
   team-a:            # 일반 팀
-    models: [mock-7b]
+    models: [mock-7b, "gemma3:4b"]
     rpm: 60
     tokens_per_day: 200000
     max_concurrency: 8
@@ -15,7 +15,7 @@ tenants:
     tokens_per_day: 3000
     max_concurrency: 2
   bench:             # 부하 테스트 전용
-    models: [mock-7b]
+    models: [mock-7b, "gemma3:4b"]
     rpm: 100000
     tokens_per_day: 1000000000
     max_concurrency: 256

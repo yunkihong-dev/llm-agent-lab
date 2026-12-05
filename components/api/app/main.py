@@ -57,10 +57,13 @@ def create_app(cfg: dict | None = None, engine: httpx.AsyncClient | None = None)
 
     @app.get("/health")
     async def health():  # 인증 없음: k8s probe / 로드밸런서용
+        # 엔진마다 health 경로가 달라서(vLLM /health, Ollama 없음) OpenAI 공통 /v1/models로 본다
         try:
-            r = await client.get("/health", timeout=2)
-            return {"api": "ok", "engine": r.json()}
-        except httpx.HTTPError as e:
+            r = await client.get("/v1/models", timeout=2)
+            r.raise_for_status()
+            return {"api": "ok", "engine": str(client.base_url),
+                    "engine_models": [m["id"] for m in r.json().get("data", [])]}
+        except (httpx.HTTPError, ValueError) as e:
             return JSONResponse({"api": "ok", "engine": f"down: {e!r}"}, status_code=503)
 
     @app.get("/v1/models")

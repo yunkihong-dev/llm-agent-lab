@@ -24,7 +24,8 @@ endif
 	@echo "engine=$(ENGINE)  model=$(MODEL)"
 
 down:
-	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; rm -f $(RUN)/*.pid; echo stopped
+	@-pkill -f "uvicorn server:app --port 8001"; pkill -f "uvicorn app.main:app --port 8000"; rm -f $(RUN)/*.pid
+	@for i in $$(seq 1 50); do lsof -iTCP:8000 -iTCP:8001 -sTCP:LISTEN >/dev/null || break; perl -e 'select(undef,undef,undef,0.1)'; done; echo stopped
 
 # 질문 한 번:  make ask Q="하늘은 왜 파래?"   (ENGINE=ollama 이면 MODEL 기본값이 gemma3:4b)
 ask:

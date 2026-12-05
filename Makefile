@@ -12,8 +12,11 @@ else
 endif
 GW_NAME := llm-gateway
 CA := components/gateway/certs/ca.crt
-# 기본은 게이트웨이(HTTPS :8443) 경유. DIRECT=1 이면 API(:8000)에 직접
-ifeq ($(DIRECT),1)
+# 기본은 게이트웨이(HTTPS :8443) 경유. DIRECT=1 이면 API(:8000)에 직접, K8S=1 이면 k3s 클러스터(:9443)
+ifeq ($(K8S),1)
+  URL := https://localhost:9443
+  TLS := --cacert $(CA)
+else ifeq ($(DIRECT),1)
   URL := http://localhost:8000
   TLS :=
 else
@@ -23,7 +26,11 @@ endif
 include components/gateway/version.env
 
 # ask/bench는 지금 켜져 있는 엔진의 모델을 자동으로 쓴다 (make up 때 기록). MODEL=... 로 덮어쓰기 가능
+ifeq ($(K8S),1)
+MODEL ?= $(or $(shell cat $(RUN)/k8s-model 2>/dev/null),mock-7b)
+else
 MODEL ?= $(or $(shell cat $(RUN)/model 2>/dev/null),$(UP_MODEL))
+endif
 
 up: down   # 켜져 있던 게 있으면 끄고 새로 켠다
 	@mkdir -p $(RUN)
@@ -35,7 +42,7 @@ endif
 	@cd components/api && (ENGINE_URL=$(ENGINE_URL) uv run uvicorn app.main:app --port 8000 --log-level warning > ../../$(RUN)/api.log 2>&1 & echo $$! > ../../$(RUN)/api.pid)
 	@curl -s --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null localhost:8000/health
 	@components/gateway/mkcert.sh >/dev/null
-	@docker run -d --name $(GW_NAME) -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
+	@docker run -d --name $(GW_NAME) --add-host api:host-gateway -p 8443:8443 -p 8080:8080 -p 127.0.0.1:9901:9901 \
 	  -v $(CURDIR)/components/gateway/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro \
 	  -v $(CURDIR)/components/gateway/certs:/certs:ro $(ENVOY_IMAGE) >/dev/null
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:8443/health; echo
@@ -70,4 +77,61 @@ gw-stats:  # Envoy 내부 통계 중 핵심만
 test:
 	@cd components/api && uv run pytest -q
 
-.PHONY: up down ask bench token test gw-logs gw-stats
+# ===================== 4단계: k3s(k3d) 클러스터 =====================
+#   make k8s-up                 클러스터 생성 + 이미지 빌드/적재 + 배포 (처음 2~3분)
+#   make ask K8S=1 Q="..."      클러스터 게이트웨이(:9443)로 질문
+#   make k8s-engine ENGINE=ollama   API가 맥의 Ollama를 엔진으로 쓰게 전환 (mock으로 되돌리기: ENGINE=mock)
+#   make k8s-status / k8s-down
+CLUSTER := llm
+K := kubectl --context k3d-$(CLUSTER) -n llm
+API_V := $(shell grep '^version' components/api/pyproject.toml | cut -d'"' -f2)
+ENG_V := $(shell grep '^version' components/engine/mock/pyproject.toml | cut -d'"' -f2)
+
+k8s-up: k8s-cluster k8s-images k8s-deploy
+
+k8s-cluster:
+	@k3d cluster get $(CLUSTER) >/dev/null 2>&1 || k3d cluster create $(CLUSTER) --agents 2 \
+	  --k3s-arg "--disable=traefik@server:0" \
+	  --k3s-arg "--node-label=pool=cpu@agent:0" \
+	  --k3s-arg "--node-label=pool=gpu@agent:1" \
+	  --k3s-arg "--node-taint=nvidia.com/gpu=present:NoSchedule@agent:1" \
+	  -p "9443:9443@loadbalancer" -p "9080:9080@loadbalancer" --wait
+	@kubectl --context k3d-$(CLUSTER) get nodes -L pool --no-headers
+
+k8s-images:
+	@docker build -q -t llm-api:$(API_V) components/api >/dev/null
+	@docker build -q -t mock-engine:$(ENG_V) components/engine/mock >/dev/null
+	@k3d image import -c $(CLUSTER) llm-api:$(API_V) mock-engine:$(ENG_V) 2>&1 | tail -1
+
+k8s-deploy:
+	@components/gateway/mkcert.sh >/dev/null
+	@kubectl --context k3d-$(CLUSTER) apply -f deploy/k8s/00-namespace.yaml >/dev/null
+	@$(K) create configmap api-config --from-file=api.yaml=components/api/config/api.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@sed 's/port_redirect: 8443/port_redirect: 9443/' components/gateway/envoy/envoy.yaml > $(RUN)/envoy-k8s.yaml
+	@$(K) create configmap envoy-config --from-file=envoy.yaml=$(RUN)/envoy-k8s.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@$(K) create secret tls gateway-tls --cert=components/gateway/certs/server.crt --key=components/gateway/certs/server.key --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
+	@for f in redis engine api gateway; do \
+	  h=$$(cat components/api/config/api.yaml $(RUN)/envoy-k8s.yaml | shasum | cut -c1-12); \
+	  sed -e "s|CONFIG_HASH|$$h|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" deploy/k8s/$$f.yaml \
+	  | kubectl --context k3d-$(CLUSTER) apply -f - | sed 's/^/  /'; done
+	@for d in redis engine api gateway; do $(K) rollout status deploy/$$d --timeout=180s | tail -1; done
+	@echo mock-7b > $(RUN)/k8s-model
+	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:9443/health; echo
+
+k8s-engine:
+ifeq ($(ENGINE),ollama)
+	@$(K) set env deploy/api ENGINE_URL=http://host.k3d.internal:11434 >/dev/null && echo gemma3:4b > $(RUN)/k8s-model
+else
+	@$(K) set env deploy/api ENGINE_URL=http://engine:8001 >/dev/null && echo mock-7b > $(RUN)/k8s-model
+endif
+	@$(K) rollout status deploy/api --timeout=180s | tail -1
+	@curl -s --cacert $(CA) https://localhost:9443/health; echo
+
+k8s-status:
+	@kubectl --context k3d-$(CLUSTER) get nodes -L pool
+	@echo; $(K) get pods -o wide
+
+k8s-down:
+	@k3d cluster delete $(CLUSTER)
+
+.PHONY: up down ask bench token test gw-logs gw-stats k8s-up k8s-cluster k8s-images k8s-deploy k8s-engine k8s-status k8s-down

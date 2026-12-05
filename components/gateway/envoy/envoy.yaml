@@ -5,7 +5,7 @@
 #   전체 요청률 제한(API 보호용) · 타임아웃 · 동시 연결 상한 · request-id 발급 · 접근 로그
 # 맡지 않는 일 (API 몫): 누가 · 어떤 모델 · 토큰 몇 개 → 인증/인가/토큰 quota
 #
-# upstream(API) 주소는 컨테이너에서 맥의 8000번을 가리킨다. k3s로 가면 Service 이름으로 바뀐다.
+# upstream 주소는 "api:8000". 로컬 docker에서는 --add-host로 맥을, k8s에서는 같은 이름의 headless Service를 가리킨다.
 
 admin:
   address: {socket_address: {address: 0.0.0.0, port_value: 9901}}   # 호스트에는 127.0.0.1로만 노출
@@ -95,9 +95,17 @@ static_resources:
                   cluster: api
                   timeout: 600s        # 응답 전체 상한(긴 스트림 대비). 0이면 무제한
                   idle_timeout: 60s    # 스트림 중 60초간 토큰이 없으면 끊는다
-                  retry_policy:        # 연결 자체가 안 됐을 때만 재시도. 생성 도중 재시도는 금지(중복 과금)
-                    retry_on: "connect-failure,refused-stream"
-                    num_retries: 2
+                  retry_policy:
+                    # 요청이 API에 "닿기 전에" 실패한 경우만 재시도. 생성 도중 재시도는 금지(중복 생성·과금)
+                    #   connect-failure      : 연결 자체 실패 (내려간 파드)
+                    #   refused-stream       : HTTP/2 스트림 거절
+                    #   reset-before-request : 요청을 다 보내기 전에 끊김 (종료 중인 파드가 keep-alive 연결을 닫음)
+                    retry_on: "connect-failure,refused-stream,reset-before-request"
+                    num_retries: 3
+                    retry_host_predicate:          # 재시도는 방금 실패한 파드가 아닌 다른 파드로
+                    - name: envoy.retry_host_predicates.previous_hosts
+                      typed_config: {"@type": type.googleapis.com/envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate}
+                    host_selection_retry_max_attempts: 5
               - match: {prefix: "/"}
                 direct_response: {status: 404, body: {inline_string: "not found\n"}}
           http_filters:
@@ -123,17 +131,25 @@ static_resources:
   clusters:
   - name: api
     type: STRICT_DNS
-    dns_lookup_family: V4_ONLY     # 도커 데스크톱의 host.docker.internal이 IPv6로 먼저 풀리면 연결 실패
+    dns_lookup_family: V4_ONLY
+    # 기본값(false)이면 DNS에서 빠진 파드도 헬스체크에 실패할 때까지(~10초) 계속 요청을 받는다 → 종료 중 파드로 503
+    ignore_health_on_host_removal: true
+    dns_refresh_rate: 2s           # 파드가 바뀌면 2초 안에 알아챈다 (기본 5s). k8s headless Service의 DNS TTL은 5s     # 이름이 IPv6로 먼저 풀리면 연결 실패하는 환경이 있어 IPv4만
     connect_timeout: 2s
     lb_policy: LEAST_REQUEST       # API를 여러 개 띄우면, 처리 중인 요청이 적은 쪽으로
     load_assignment:
       cluster_name: api
       endpoints:
       - lb_endpoints:
-        - endpoint: {address: {socket_address: {address: host.docker.internal, port_value: 8000}}}
+        - endpoint: {address: {socket_address: {address: api, port_value: 8000}}}
     circuit_breakers:              # API 한 덩어리에 동시에 걸 수 있는 상한. 넘으면 즉시 503 (overflow)
       thresholds:
       - {max_connections: 1024, max_pending_requests: 256, max_requests: 512, max_retries: 3}
+    outlier_detection:             # 연결 실패가 연달아 나는 파드는 잠시 빼 둔다(수동 헬스체크)
+      consecutive_local_origin_failure: 2
+      split_external_local_origin_errors: true
+      base_ejection_time: 10s
+      max_ejection_percent: 50
     health_checks:
     - timeout: 2s
       interval: 5s

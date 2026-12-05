@@ -5,6 +5,7 @@ import os
 import pathlib
 import time
 
+import fakeredis
 import httpx
 import jwt
 import pytest
@@ -39,12 +40,13 @@ def keypair(tmp_path):
     return pem, tmp_path / "jwks.json"
 
 
-@pytest.fixture
-async def api(keypair):
+@pytest.fixture(params=["memory", "redis"])
+async def api(keypair, request):
     cfg = load_config()
     cfg["jwt"]["jwks_file"] = str(keypair[1])
     engine = httpx.AsyncClient(transport=httpx.ASGITransport(mock_engine.app), base_url="http://engine")
-    app = create_app(cfg, engine)
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True) if request.param == "redis" else None
+    app = create_app(cfg, engine, redis)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://api") as c:
         c.app = app
         yield c
@@ -138,9 +140,35 @@ async def test_streaming_settles_actual_usage(api):
 
 async def test_concurrency_limit(api):
     lim = api.app.state.limiter
-    t1, _ = lim.admit("team-b", "mock-7b", 1, 1)
-    t2, _ = lim.admit("team-b", "mock-7b", 1, 1)
+    t1, _ = await lim.admit("team-b", "mock-7b", 1, 1)
+    t2, _ = await lim.admit("team-b", "mock-7b", 1, 1)
     r = await api.post("/v1/chat/completions", json=chat(max_tokens=1), headers=B)
     assert r.status_code == 429 and r.json()["error"]["code"] == "rate_limit_concurrency"
-    t1.settle(2); t2.settle(2)
+    await t1.settle(2); await t2.settle(2)
     assert (await api.post("/v1/chat/completions", json=chat(max_tokens=1), headers=B)).status_code == 200
+
+
+async def test_two_api_replicas_share_limits(keypair):
+    """API 2대가 같은 Redis를 보면 team-b(5 rpm)는 합쳐서 5번만 통과해야 한다."""
+    cfg = load_config()
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+    engine = httpx.AsyncClient(transport=httpx.ASGITransport(mock_engine.app), base_url="http://engine")
+    apps = [create_app(cfg, engine, redis) for _ in range(2)]
+    clients = [httpx.AsyncClient(transport=httpx.ASGITransport(a), base_url="http://api") for a in apps]
+    codes = [(await clients[i % 2].post("/v1/chat/completions", json=chat(max_tokens=1), headers=B)).status_code
+             for i in range(8)]
+    assert codes.count(200) == 5 and codes.count(429) == 3
+
+
+async def test_lease_expires_if_api_dies(keypair):
+    """요청 도중 API가 죽어 settle을 못 해도, 임대가 만료되면 동시성 자리가 돌아온다."""
+    from app.policy import RedisLimiter
+    now = [1_000_000.0]
+    lim = RedisLimiter(load_config(), fakeredis.FakeAsyncRedis(decode_responses=True), clock=lambda: now[0])
+    await lim.admit("team-b", "mock-7b", 1, 1)
+    await lim.admit("team-b", "mock-7b", 1, 1)      # max_concurrency=2 꽉 참, settle 없이 "죽음"
+    with pytest.raises(Exception):
+        await lim.admit("team-b", "mock-7b", 1, 1)
+    now[0] += 700                                    # 임대(660s) 만료 후
+    t, _ = await lim.admit("team-b", "mock-7b", 1, 1)
+    assert t.reserved == 2

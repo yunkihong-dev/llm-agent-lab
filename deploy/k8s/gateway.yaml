@@ -1,0 +1,43 @@
+# 게이트웨이(Envoy) — 클러스터의 유일한 입구. LoadBalancer Service로 노출
+# (k3d가 맥의 9443/9080을 이 Service로 연결한다)
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: gateway, namespace: llm, labels: {app: gateway}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: gateway}}
+  template:
+    metadata:
+      labels: {app: gateway}
+      annotations: {config-hash: "CONFIG_HASH"}
+    spec:
+      nodeSelector: {pool: cpu}
+      containers:
+      - name: envoy
+        image: ENVOY_IMAGE
+        args: ["-c", "/etc/envoy/envoy.yaml", "--log-level", "warn"]
+        ports: [{containerPort: 8443}, {containerPort: 8080}, {containerPort: 9901}]
+        volumeMounts:
+        - {name: config, mountPath: /etc/envoy, readOnly: true}
+        - {name: tls, mountPath: /certs, readOnly: true}
+        readinessProbe: {httpGet: {path: /ready, port: 9901}, periodSeconds: 3}
+        resources:
+          requests: {cpu: 50m, memory: 64Mi}
+          limits: {memory: 256Mi}
+      volumes:
+      - {name: config, configMap: {name: envoy-config}}
+      # TLS Secret의 파일명(tls.crt/tls.key)을 Envoy 설정이 기대하는 이름으로 바꿔 꽂는다
+      - name: tls
+        secret:
+          secretName: gateway-tls
+          items: [{key: tls.crt, path: server.crt}, {key: tls.key, path: server.key}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: gateway, namespace: llm}
+spec:
+  type: LoadBalancer
+  selector: {app: gateway}
+  ports:
+  - {name: https, port: 9443, targetPort: 8443}
+  - {name: http, port: 9080, targetPort: 8080}

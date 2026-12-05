@@ -1,0 +1,52 @@
+# API (FastAPI) — CPU 노드풀, 2대. 한도는 Redis로 공유.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: api, namespace: llm, labels: {app: api}}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: api}}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}   # 새 파드가 Ready가 된 뒤에 옛 파드를 내린다
+  template:
+    metadata:
+      labels: {app: api}
+      annotations:
+        config-hash: "CONFIG_HASH"   # 설정(ConfigMap)이 바뀌면 이 값이 바뀌어 파드가 다시 뜬다 (Makefile이 채움)
+    spec:
+      nodeSelector: {pool: cpu}
+      # 종료 순서: 엔드포인트에서 빠짐 + preStop 15초 대기(그동안 게이트웨이가 DNS로 알아채고 새 요청을 안 보냄)
+      #   → SIGTERM → uvicorn이 새 연결 거절, 진행 중 스트림은 최대 600초까지 마저 보냄
+      terminationGracePeriodSeconds: 620
+      containers:
+      - name: api
+        image: llm-api:0.2.0
+        ports: [{containerPort: 8000}]
+        env:
+        - {name: ENGINE_URL, value: "http://engine:8001"}
+        - {name: REDIS_URL, value: "redis://redis:6379/0"}
+        volumeMounts: [{name: config, mountPath: /app/config, readOnly: true}]
+        lifecycle:
+          preStop: {exec: {command: ["python", "-c", "import time; time.sleep(15)"]}}
+        livenessProbe: {httpGet: {path: /livez, port: 8000}, periodSeconds: 10, failureThreshold: 3}
+        readinessProbe: {httpGet: {path: /readyz, port: 8000}, periodSeconds: 3, failureThreshold: 2}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {memory: 512Mi}
+        securityContext:
+          runAsNonRoot: true
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+      volumes:
+      - {name: config, configMap: {name: api-config}}
+---
+# headless Service(clusterIP: None): DNS가 파드 IP들을 그대로 돌려준다
+# → Envoy가 파드 하나하나를 보고 LEAST_REQUEST로 고른다 (VIP 하나면 Envoy는 1대로 착각)
+apiVersion: v1
+kind: Service
+metadata: {name: api, namespace: llm}
+spec:
+  clusterIP: None
+  selector: {app: api}
+  ports: [{port: 8000}]

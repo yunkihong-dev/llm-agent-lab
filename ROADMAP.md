@@ -23,7 +23,7 @@ mock 엔진으로 대신한다. 나중에 vLLM/SGLang으로 바꿔도 위쪽(API
 | 1 | HTTP · OpenAI 호환 API · 스트리밍(SSE) · **TTFT/TPOT/ITL/E2E 측정** | ✅ |
 | 2 | 인증(API Key · JWT/JWKS) · 인가(테넌트별 모델) · 한도(RPM 토큰버킷 · 동시성 · 일일 토큰 예약/정산) | ✅ |
 | 3 | 게이트웨이(Envoy) — TLS·리다이렉트·경로 화이트리스트·본문 제한·전체 요청률 제한·타임아웃·request-id·접근 로그 | ✅ |
-| 4 | 컨테이너화 + k3s(k3d) 로컬 클러스터 — CPU 노드풀 / GPU 노드풀(taint·label) | |
+| 4 | 컨테이너화 + k3s(k3d) — CPU/GPU 노드풀(label·taint), API 2대 + Redis 공유 한도, 무중단 롤링 업데이트 | ✅ |
 | 5 | Observability — Prometheus 메트릭, Loki 로그, OpenTelemetry 트레이스(APM), Grafana | |
 | 6 | 보안 — 민감정보 토큰화(PII), 시크릿 관리, NetworkPolicy, 감사 로그 | |
 | 7 | 툴 콜링 · MCP 서버 연동 | |

@@ -8,12 +8,19 @@ model_engines:
     url: http://127.0.0.1:11434
     # kimi-k3:cloud 는 Ollama 클라우드 모델이다: 맥이 아니라 ollama.com에서 돈다(계정에 크레딧/구독 필요, 프롬프트가 밖으로 나감)
     models: ["gemma3:4b", "llama3.1:latest", "kimi-k3:cloud"]
+  # NVIDIA GPU가 달린 PC(RTX 4070 SUPER 12GB)의 Ollama. 에이전트용 모델(다단계 툴 콜이 되는 모델)을 여기서 돌린다.
+  # 그 PC에서 플랫폼까지 같이 띄우면 주소는 아래 그대로(같은 기계)이고,
+  # 맥에서 플랫폼을 띄우고 엔진만 그 PC를 쓰려면 ENGINE_URL_GPU=http://<그 PC의 IP>:11434 (docs/06 참고)
+  gpu:
+    url: http://127.0.0.1:11434
+    # gemma4-12b-64k: gemma4:12b에 컨텍스트 길이만 64K로 늘린 것(ollama create, docs/06). 코딩 에이전트용
+    models: ["qwen2.5:7b", "qwen2.5:14b", "qwen3.5:9b", "gemma4:12b", "gemma4-12b-64k"]
 default_max_tokens: 256
 
 # 인가·한도의 단위는 "테넌트"(팀/서비스). 키나 토큰은 결국 테넌트 하나로 귀결된다.
 tenants:
   team-a:            # 일반 팀
-    models: [mock-7b, "gemma3:4b", "llama3.1:latest", "kimi-k3:cloud"]
+    models: [mock-7b, "gemma3:4b", "llama3.1:latest", "kimi-k3:cloud", "qwen2.5:7b", "qwen2.5:14b", "qwen3.5:9b", "gemma4:12b"]
     tools: ["*"]     # 에이전트가 쓸 수 있는 툴 (6단계). "서버__툴" 이름 또는 "서버__*"
     rpm: 60
     tokens_per_day: 200000
@@ -24,19 +31,26 @@ tenants:
     rpm: 5
     tokens_per_day: 3000
     max_concurrency: 2
-  bench:             # 부하 테스트 전용
-    models: [mock-7b, "gemma3:4b"]
+  coder:             # 코딩 에이전트(tools/dev.py code) 전용. 스텝마다 프롬프트가 길어 토큰을 많이 쓴다
+    models: ["gemma4-12b-64k", "gemma4:12b", mock-7b]
+    tools: ["code__*"]
+    rpm: 600
+    tokens_per_day: 50000000
+    max_concurrency: 4
+  bench:             # 부하 테스트 · 에이전트 실측(tools/agent_eval.py) 전용
+    models: [mock-7b, "gemma3:4b", "llama3.1:latest", "qwen2.5:7b", "qwen2.5:14b", "qwen3.5:9b", "gemma4:12b"]
     tools: ["*"]
     rpm: 100000
     tokens_per_day: 1000000000
     max_concurrency: 256
 
-# API 키: 원문 대신 sha256만 저장. (아래 3개는 로컬 개발용 고정 키)
-#   sk-dev-team-a / sk-dev-team-b / sk-dev-bench
+# API 키: 원문 대신 sha256만 저장. (아래 4개는 로컬 개발용 고정 키)
+#   sk-dev-team-a / sk-dev-team-b / sk-dev-bench / sk-dev-coder
 # 새 키: uv run --project tools/devauth python tools/devauth/devauth.py apikey --tenant team-a
 api_keys:
   - {id: dev-a, tenant: team-a, sha256: 226a2797b1c43ccafa333781144469f6cb74b09b8d5c8a62585a3768b6ce3a0f}
   - {id: dev-b, tenant: team-b, sha256: 7cf53b773c4e881038993940e8847b56358c5897d501bbab87b65a7ffcc8b489}
+  - {id: dev-coder, tenant: coder, sha256: 4db68ac62d742f66262fd6a83fc3b99a1e83278575126fd52a6b32051dd4c01b}
   - {id: dev-bench, tenant: bench, sha256: c4a6a54a3d922b4dc24000cd72a889c637e6dcbc52482d13dcc8f03b3ead2a57}
 
 # JWT: IdP(Keycloak 등)가 발급한 토큰을 JWKS 공개키로 검증

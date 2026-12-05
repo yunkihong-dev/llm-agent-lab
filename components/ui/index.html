@@ -62,6 +62,25 @@
   .caret::after{content:"▍"; color:var(--accent); animation:blink 1s steps(1) infinite}
   @keyframes blink{50%{opacity:0}}
 
+  /* agent */
+  #alog{flex:1; overflow:auto; padding:24px max(24px, calc(50% - 400px))}
+  .abar{display:flex; gap:14px; align-items:center; flex-wrap:wrap; padding:10px max(24px, calc(50% - 400px)); border-bottom:1px solid var(--line); background:var(--panel); font-size:13px; color:var(--sub)}
+  .abar input[type=number]{width:64px; padding:4px 8px}
+  .abar label{display:inline-flex; align-items:center; gap:5px; margin:0; font-family:var(--mono); font-size:12px; cursor:pointer}
+  .abar label input{width:auto}
+  .step{border-left:2px solid var(--line); margin:0 0 10px 2px; padding:2px 0 2px 12px}
+  .step.live{border-left-color:var(--accent)}
+  .step .sh{font-size:12px; color:var(--faint)}
+  .step .sh b{color:var(--sub); font-weight:600}
+  .tool{font-family:var(--mono); font-size:12px; margin:6px 0; padding:8px 10px; background:#fff; border:1px solid var(--line); border-radius:8px}
+  .tool .call{color:var(--text); word-break:break-all}
+  .tool .out{color:var(--sub); margin-top:4px; white-space:pre-wrap; word-break:break-word; max-height:120px; overflow:auto}
+  .tool .tag{display:inline-block; padding:0 6px; border-radius:999px; margin-right:6px; background:var(--bg); color:var(--sub)}
+  .tool .tag.ok{background:#e7f8ef; color:#067647} .tool .tag.bad{background:#fdecec; color:var(--bad)}
+  .step .text{white-space:pre-wrap; word-break:break-word; margin-top:4px}
+  .step .text.retracted{font-family:var(--mono); font-size:12px; color:var(--faint); text-decoration:line-through}
+  .step .why{font-size:12px; color:var(--warn); margin-top:2px}
+
   /* load test */
   #load{padding:24px; overflow:auto; gap:16px}
   .grid{display:grid; grid-template-columns:repeat(4, 1fr); gap:12px}
@@ -86,6 +105,7 @@
   <div class="status"><span class="dot" id="dot"></span><span id="statusText">연결 확인 중…</span></div>
   <div class="tabs">
     <button class="on" data-tab="chat">대화</button>
+    <button data-tab="agent">에이전트</button>
     <button data-tab="load">부하 실험</button>
   </div>
 </header>
@@ -127,6 +147,21 @@
       <textarea id="input" placeholder="메시지 입력 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
       <button class="ghost" type="button" id="clear" title="대화 지우기">지우기</button>
       <button class="primary" id="send">보내기</button>
+    </form>
+  </section>
+
+  <!-- 에이전트 (6단계) -->
+  <section class="view" id="agent">
+    <div class="abar">
+      <span>최대 스텝 <input type="number" id="aSteps" value="6" min="1" max="6"></span>
+      <span>툴</span><span id="aTools" style="display:contents"></span>
+      <span class="hint" id="aToolsHint" style="margin:0"></span>
+    </div>
+    <div id="alog"><div class="empty" id="aempty"><b>툴을 쓰는 질문을 해 보세요</b>예: "1234 곱하기 5678은?", "지금 몇 시야?", "최근 5분 TTFT가 어때? 엔진이 밀려 있어?"<br>모델이 툴을 부르고, 결과를 읽고, 다시 생각하는 과정이 스텝마다 그대로 보입니다.</div></div>
+    <form class="composer" id="acomposer">
+      <textarea id="ainput" placeholder="에이전트에게 시킬 일 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+      <button class="ghost" type="button" id="aclear" title="대화 지우기">지우기</button>
+      <button class="primary" id="asend">실행</button>
     </form>
   </section>
 
@@ -309,6 +344,118 @@ $("input").addEventListener("keydown", (e) => {
 });
 $("clear").onclick = () => { history = []; $("log").innerHTML = ""; };
 
+// ---------- 에이전트 (6단계) ----------
+// POST /v1/agent/runs 의 SSE를 읽어 스텝·툴 호출·글을 일어나는 대로 그린다.
+// 대화 탭은 "모델 호출 1번"이고, 여기는 "모델 호출 여러 번 + 툴 실행"이 요청 하나다.
+let aAbort = null, aHistory = [];
+
+async function loadAgentTools() {
+  const box = $("aTools"); box.innerHTML = ""; $("aToolsHint").textContent = "";
+  let r;
+  try { r = await fetch("/v1/agent/tools", { headers: authHeaders() }); }
+  catch { $("aToolsHint").textContent = "에이전트에 닿을 수 없습니다"; return; }
+  if (!r.ok) { $("aToolsHint").textContent = r.status === 404 || r.status === 503 ? "에이전트가 꺼져 있습니다" : `${r.status}`; return; }
+  const tools = (await r.json()).data;
+  for (const t of tools) {
+    const l = document.createElement("label");
+    l.title = t.description;
+    l.innerHTML = `<input type="checkbox" checked>`;
+    l.querySelector("input").value = t.name;
+    l.append(t.name.split("__").slice(1).join("__"));
+    box.appendChild(l);
+  }
+  $("aToolsHint").textContent = tools.length ? "이 팀에 허용된 툴만 보입니다. 체크를 풀면 이번 실행에서 뺍니다." : "이 팀이 쓸 수 있는 툴이 없습니다.";
+}
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+async function runAgent() {
+  const text = $("ainput").value.trim();
+  if (!text || aAbort) return;
+  $("ainput").value = ""; $("aempty")?.remove();
+  const log = $("alog"), scroll = () => { log.scrollTop = 1e9; };
+  const u = el("div", "msg user"); u.append(el("div", "who", "나"), el("div", "body", text)); log.appendChild(u);
+  const box = el("div", "msg bot"); box.append(el("div", "who", `에이전트 · ${$("model").value}`)); log.appendChild(box); scroll();
+  const boxes = [...document.querySelectorAll("#aTools input")], picked = boxes.filter((b) => b.checked).map((b) => b.value);
+  const body = { model: $("model").value, stream: true, max_tokens: +$("maxTokens").value, max_steps: +$("aSteps").value || 6,
+                 messages: [...aHistory, { role: "user", content: text }] };
+  if (boxes.length && picked.length < boxes.length) body.tools = picked.length ? picked : ["-"];   // 전부 풀면 "아무 툴도 아님"
+  aAbort = new AbortController(); $("asend").textContent = "중지";
+  let step = null, textEl = null, done = null, headers = null;
+  const tools = {};
+  const fail = (msg, chips = "") => { box.className = "msg err"; box.append(el("div", "body", msg)); box.insertAdjacentHTML("beforeend", `<div class="chips">${chips}</div>`); };
+  try {
+    const resp = await fetch("/v1/agent/runs", { method: "POST", signal: aAbort.signal,
+      headers: { ...authHeaders(), "content-type": "application/json" }, body: JSON.stringify(body) });
+    headers = resp.headers;
+    if (!resp.ok) {
+      const e = await parseError(resp);
+      fail(`${e.status} · ${e.source}에서 막음\n${e.msg}`, (e.code ? chip("code", e.code) : "") + traceChip(headers));
+      return;
+    }
+    const reader = resp.body.getReader(), dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done: eof } = await reader.read();
+      if (eof) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n"); buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith("data: {")) continue;
+        const e = JSON.parse(line.slice(6));
+        if (e.type === "step.started") {
+          step?.classList.remove("live");
+          step = el("div", "step live"); textEl = null;
+          const sh = el("div", "sh"); sh.append(el("b", "", `스텝 ${e.step}`));
+          step.append(sh);
+          if (e.forced_final) step.append(el("div", "why", "스텝 상한에 닿아 툴 없이 답하게 했습니다"));
+          box.appendChild(step);
+        } else if (e.type === "message.delta") {
+          if (!textEl) { textEl = el("div", "text caret"); step.appendChild(textEl); }
+          textEl.textContent += e.text;
+        } else if (e.type === "message.retracted") {
+          // 모델이 툴 콜을 글(JSON)로 냈고, 에이전트가 그것을 툴 콜로 구제했다 → 방금 글은 답이 아니다
+          if (textEl) { textEl.className = "text retracted"; textEl = null; }
+          step.append(el("div", "why", `툴 콜이 글로 새어 나와 에이전트가 툴 콜 ${e.calls}개로 바꿔 실행합니다`));
+        } else if (e.type === "tool.started") {
+          textEl?.classList.remove("caret"); textEl = null;
+          const t = el("div", "tool"); t.append(el("div", "call", `→ ${e.name.split("__").slice(1).join("__") || e.name}(${e.arguments})`));
+          tools[e.step + ":" + e.id] = t; step.appendChild(t);
+        } else if (e.type === "tool.finished") {
+          const t = tools[e.step + ":" + e.id]; if (!t) continue;
+          const out = el("div", "out"); out.append(el("span", "tag " + (e.result === "ok" ? "ok" : "bad"), e.result), el("span", "tag", ms(e.ms) + "ms"), e.output);
+          t.appendChild(out);
+        } else if (e.type === "step.finished") {
+          textEl?.classList.remove("caret");
+          step.querySelector(".sh").append(` · 모델 ${ms(e.llm_ms)}ms · TTFT ${ms(e.ttft_ms)}ms · 토큰 ${e.prompt_tokens}→${e.completion_tokens}`);
+          step.classList.remove("live");
+        } else if (e.type === "run.finished") done = e;
+        scroll();
+      }
+    }
+    if (!done) { fail("실행이 끝나기 전에 연결이 끊겼습니다"); return; }
+    const color = done.status === "completed" ? "var(--ok)" : done.status === "max_steps" ? "var(--warn)" : "var(--bad)";
+    if (done.error) box.append(el("div", "why", `${done.error.code}: ${done.error.message}`));
+    box.insertAdjacentHTML("beforeend", `<div class="chips"><span class="chip" style="color:${color}"><b style="color:${color}">${done.status}</b></span>${
+      chip("스텝", done.steps) + chip("툴 호출", done.tool_calls) + chip("E2E", (done.e2e_ms / 1000).toFixed(2) + "s") +
+      chip("토큰", `${done.usage.prompt_tokens}→${done.usage.completion_tokens}`) + chip("파드", headers.get("x-served-by") || "-") + traceChip(headers)}</div>`);
+    // 다음 질문에는 질문과 최종 답만 이어 붙인다(툴 호출 과정은 그 실행 안에서만 쓰인다)
+    if (done.answer) aHistory.push({ role: "user", content: text }, { role: "assistant", content: done.answer });
+    loadUsage();
+  } catch (e) {
+    if (e.name === "AbortError") box.insertAdjacentHTML("beforeend", `<div class="chips">${chip("상태", "중지함")}</div>`);
+    else fail(String(e));
+  } finally {
+    box.querySelectorAll(".caret").forEach((x) => x.classList.remove("caret")); step?.classList.remove("live");
+    aAbort = null; $("asend").textContent = "실행"; scroll();
+  }
+}
+$("acomposer").addEventListener("submit", (e) => { e.preventDefault(); aAbort ? aAbort.abort() : runAgent(); });
+$("ainput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); runAgent(); }
+});
+$("aclear").onclick = () => { aHistory = []; $("alog").innerHTML = ""; };
+
 // ---------- 부하 실험 ----------
 let loadAbort = null;
 const pct = (xs, p) => { if (!xs.length) return NaN; const s = [...xs].sort((a, b) => a - b), k = (s.length - 1) * p / 100, f = Math.floor(k), c = Math.min(f + 1, s.length - 1); return s[f] + (s[c] - s[f]) * (k - f); };
@@ -396,7 +543,7 @@ document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => {
 $("maxTokens").oninput = () => $("maxOut").textContent = $("maxTokens").value;
 $("who").onchange = () => { $("custom").style.display = $("who").value === "custom" ? "block" : "none"; refresh(); };
 $("custom").onchange = refresh;
-function refresh() { $("uRpm").textContent = "- / -"; loadModels(); loadUsage(); }
+function refresh() { $("uRpm").textContent = "- / -"; loadModels(); loadUsage(); loadAgentTools(); }
 health(); setInterval(health, 5000); refresh();
 </script>
 </body>

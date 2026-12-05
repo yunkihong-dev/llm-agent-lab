@@ -21,6 +21,7 @@ from prometheus_client import REGISTRY
 os.environ.update(AGENT_NO_AUTOAPP="1", API_NO_AUTOAPP="1", DECODE_MS="1", PREFILL_MS_PER_TOKEN="0")
 from app import telemetry as tel  # noqa: E402
 from app.main import create_app, load_config  # noqa: E402
+from app.rescue import rescue_tool_calls  # noqa: E402
 from app.tools import ToolRegistry, allowed  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
@@ -62,6 +63,7 @@ async def slow(seconds: float = 1) -> str:
 def make_agent(api_client, **limits):
     cfg = load_config()
     cfg["limits"] |= limits
+    cfg["tools"] = ["*"]      # 기본 실행에 보여 줄 툴: 테스트에서는 lab 서버의 툴도 쓴다
     registry = ToolRegistry({"platform": platform_tools.mcp, "lab": lab})
     app = create_app(cfg, api_client, registry)
     return httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://agent")
@@ -132,6 +134,24 @@ async def test_parallel_tool_calls_in_one_step(agent):
                           json=run("1+1", tools=[CALC, TIME], params={"mock_parallel": 2}))).json()
     assert d["steps"] == 2
     assert [t["name"] for t in d["step_details"][0]["tool_calls"]] == [CALC, TIME]
+
+
+async def test_serial_tools_runs_one_call_per_step_and_defers_the_rest(agent):
+    """한 스텝에 툴 2개를 불러도 첫 번째만 실행한다. 두 번째는 '결과를 보고 다시 불러라'가 툴 결과로 돌아간다."""
+    d = (await agent.post("/v1/agent/runs", headers=A,
+                          json=run("1+1", tools=[CALC, TIME], serial_tools=True, params={"mock_parallel": 2}))).json()
+    first = d["step_details"][0]["tool_calls"]
+    assert [(t["name"], t["result"]) for t in first] == [(CALC, "ok"), (TIME, "deferred")]
+    assert d["tool_calls"] == 1 and d["status"] == "completed"      # 미뤄진 호출은 실행 횟수에 들지 않는다
+    assert metric("llm_agent_tool_calls_total", tool=TIME, result="deferred") >= 1
+
+
+async def test_profile_picks_tools_limits_and_prompt_defined_by_the_platform(agent):
+    """profile=coding: 플랫폼이 정해 둔 툴 범위·한도로 돈다. 요청은 이름으로 고를 뿐이고, 없는 이름은 거절된다."""
+    ev = await stream_events(agent, A, run("안녕", profile="coding", params={"mock_tool_steps": 0}))
+    assert ev[0]["tools"] == [] and ev[0]["max_steps"] == 40       # 이 테스트의 레지스트리에는 code 서버가 없다 → 보이는 툴 0개
+    r = await agent.post("/v1/agent/runs", headers=A, json=run("안녕", profile="root"))
+    assert r.status_code == 400 and r.json()["error"]["code"] == "unknown_profile"
 
 
 # ------------------------------------------------------------------ 멈추는 조건
@@ -209,9 +229,15 @@ def scripted_api(turns):
             return JSONResponse({"error": {"message": "slow down", "code": "rate_limit_requests"}}, status_code=429)
 
         async def sse():
-            delta = {"content": "끝"} if not calls else {"tool_calls": [
-                {"index": i, "id": f"c{i}", "function": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls)]}
-            yield f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': None}]})}\n\n"
+            if isinstance(calls, str):      # 글로 답한다(조각내어 스트리밍)
+                deltas = [{"content": calls[i:i + 7]} for i in range(0, len(calls), 7)]
+            elif not calls:
+                deltas = [{"content": "끝"}]
+            else:
+                deltas = [{"tool_calls": [{"index": i, "id": f"c{i}", "function": {"name": n, "arguments": a}}
+                                          for i, (n, a) in enumerate(calls)]}]
+            for delta in deltas:
+                yield f"data: {json.dumps({'choices': [{'delta': delta, 'finish_reason': None}]})}\n\n"
             yield f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 10, 'completion_tokens': 2}})}\n\n"
             yield "data: [DONE]\n\n"
         return StreamingResponse(sse(), media_type="text/event-stream")
@@ -234,6 +260,67 @@ async def test_api_error_mid_run_ends_the_run_with_that_error():
     async with make_agent(scripted_api([[(CALC, '{"expression": "1+1"}')], 429])) as c:
         r = await c.post("/v1/agent/runs", headers=A, json=run("x"))
     assert r.status_code == 429 and r.json()["steps"] == 1 and r.json()["tool_calls"] == 1
+
+
+# ------------------------------------------------------------------ 글로 새어 나온 툴 콜
+LEAKS = [
+    '{"name": "platform__calculator", "parameters": {"expression": "6*7"}}',                  # llama3.1
+    '<tool_call>\n{"name": "platform__calculator", "arguments": {"expression": "6*7"}}\n</tool_call>',
+    '```json\n{"name": "platform__calculator", "arguments": {"expression": "6*7"}}\n```',
+    '<|python_tag|>{"name": "platform__calculator", "parameters": {"expression": "6*7"}}',
+    '{"type": "function", "function": {"name": "platform__calculator", "arguments": "{\\"expression\\": \\"6*7\\"}"}}',
+]
+
+
+@pytest.mark.parametrize("text", LEAKS)
+def test_rescue_recognizes_leaked_formats(text):
+    assert [(c["name"], json.loads(c["arguments"])) for c in rescue_tool_calls(text)] == [(CALC, {"expression": "6*7"})]
+
+
+def test_rescue_handles_several_calls_and_leaves_ordinary_text_alone():
+    two = '{"name": "a__x", "parameters": {}}; {"name": "a__y", "parameters": {"n": 1}}'
+    assert [c["name"] for c in rescue_tool_calls(two)] == ["a__x", "a__y"]
+    arr = '[{"name": "a__x", "arguments": {}}, {"name": "a__y", "arguments": {}}]'
+    assert [c["name"] for c in rescue_tool_calls(arr)] == ["a__x", "a__y"]
+    for text in ["답은 42입니다.", "",
+                 '계산기를 부르겠습니다: {"name": "platform__calculator", "parameters": {"expression": "6*7"}}',   # 문장 + JSON
+                 '{"name": "홍길동", "age": 30}',                              # 그냥 데이터
+                 '{"name": "홍길동", "parameters": {}, "comment": "x"}',       # 키가 더 있다
+                 '{"name": "platform__calculator", "parameters": [1, 2]}',     # 인자가 객체가 아니다
+                 '{"name": "platform__calculator", "parameters": {"expression": "6*']:   # 잘린 JSON
+        assert rescue_tool_calls(text) == [], text
+
+
+async def test_tool_call_leaked_as_text_is_executed_not_returned_as_the_answer():
+    """모델이 1스텝에서 툴 콜을 글로 냈다 → 답으로 끝내지 않고 툴을 실행한 뒤 2스텝에서 답을 받는다."""
+    before = metric("llm_agent_rescued_tool_calls_total", model="mock-7b")
+    async with make_agent(scripted_api([LEAKS[0]])) as c:
+        ev = await stream_events(c, A, run("6*7"))
+    kinds = [e["type"] for e in ev]
+    assert kinds.index("message.delta") < kinds.index("message.retracted") < kinds.index("tool.started")
+    tool = next(e for e in ev if e["type"] == "tool.finished")
+    assert (tool["name"], tool["result"], tool["output"]) == (CALC, "ok", "42")
+    done = ev[-1]
+    assert (done["status"], done["steps"], done["tool_calls"], done["answer"]) == ("completed", 2, 1, "끝")
+    assert done["step_details"][0]["rescued"] == 1
+    assert metric("llm_agent_rescued_tool_calls_total", model="mock-7b") == before + 1
+
+
+async def test_leaked_call_to_a_missing_tool_tells_the_model_what_exists():
+    """llama3.1에서 본 실패: 툴 결과를 받은 뒤 없는 툴 이름을 글로 쓴다 → 'unknown'과 쓸 수 있는 툴 목록이 모델에게 돌아간다."""
+    turns = [[(CALC, '{"expression": "1+1"}')], '{"name": "get_answer", "parameters": {"x": 1}}']
+    async with make_agent(scripted_api(turns)) as c:
+        d = (await c.post("/v1/agent/runs", headers=A, json=run("x"))).json()
+    assert [t["result"] for s in d["step_details"] for t in s["tool_calls"]] == ["ok", "unknown"]
+    assert (d["status"], d["steps"], d["answer"]) == ("completed", 3, "끝")
+
+
+async def test_json_in_the_forced_final_step_is_kept_as_the_answer():
+    """마지막 스텝(툴 없이 답하라고 한 스텝)에서는 구제하지 않는다: 실행할 스텝이 남지 않았다."""
+    turns = [[(CALC, '{"expression": "1+1"}')], LEAKS[0]]
+    async with make_agent(scripted_api(turns)) as c:
+        d = (await c.post("/v1/agent/runs", headers=A, json=run("x", max_steps=2))).json()
+    assert (d["status"], d["steps"], d["tool_calls"], d["answer"]) == ("max_steps", 2, 1, LEAKS[0])
 
 
 # ------------------------------------------------------------------ 관측

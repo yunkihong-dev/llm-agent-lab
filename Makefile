@@ -1,6 +1,6 @@
 # 로컬 개발: API(8000) + 엔진. mock 엔진(:8001)은 항상 켜지고, 모델 이름에 따라 API가 엔진을 고른다(api.yaml의 model_engines)
 #   make up                 기본 모델 = mock-7b — 속도/인프라 실험용, 답은 항상 같음
-#   make up ENGINE=ollama   기본 모델 = gemma3:4b (Ollama, :11434) — 실제 답변. 에이전트는 llama3.1
+#   make up ENGINE=ollama   기본 모델 = gemma3:4b (Ollama, :11434) — 실제 답변. 에이전트는 qwen2.5:7b
 RUN := .run
 ENGINE ?= mock
 ifeq ($(ENGINE),ollama)
@@ -98,8 +98,9 @@ ask:
 # ===================== 6단계: 에이전트 =====================
 #   make agent Q="1234 곱하기 5678은?"        툴을 쓰는 실행. 스텝·툴 호출·답이 일어나는 대로 출력된다
 #   make agent Q="..." STEPS=3 TOOLS=platform__calculator   스텝 상한·툴 제한
-#   make up ENGINE=ollama 이면 모델은 llama3.1(툴 콜을 지원). mock이면 각본대로 툴을 1번 부르고 답한다
-AGENT_MODEL ?= $(if $(filter mock-7b,$(MODEL)),mock-7b,llama3.1:latest)
+#   make up ENGINE=ollama 이면 모델은 qwen2.5:7b(다단계 툴 콜이 된다. llama3.1은 1스텝만 — docs/06). mock이면 각본대로 툴을 1번 부르고 답한다
+#   make agent AGENT_MODEL=llama3.1:latest Q="..."   다른 모델로
+AGENT_MODEL ?= $(if $(filter mock-7b,$(MODEL)),mock-7b,qwen2.5:7b)
 agent:
 	@Q='$(or $(Q),지금 몇 시야?)' python3 -c 'import json,os; print(json.dumps({"model":"$(AGENT_MODEL)","stream":True,"input":os.environ["Q"],"max_tokens":$(or $(MAX),$(if $(filter mock-7b,$(AGENT_MODEL)),40,400))} | ({"max_steps":int("$(STEPS)")} if "$(STEPS)" else {}) | ({"tools":"$(TOOLS)".split(",")} if "$(TOOLS)" else {}) | ({"params":json.loads(os.environ.get("PARAMS") or "{}")})))' \
 	  | curl -sN $(TLS) $(URL)/v1/agent/runs -H "authorization: Bearer $(or $(KEY),sk-dev-team-a)" -H "content-type: application/json" -d @- \
@@ -151,7 +152,9 @@ k8s-cluster:
 k8s-images:
 	@docker build -q -t llm-api:$(API_V) components/api >/dev/null
 	@docker build -q -t mock-engine:$(ENG_V) components/engine/mock >/dev/null
-	@k3d image import -c $(CLUSTER) llm-api:$(API_V) mock-engine:$(ENG_V) 2>&1 | tail -1
+	@docker build -q -t llm-agent:$(AGENT_V) components/agent >/dev/null
+	@docker build -q -t platform-tools:$(TOOLS_V) components/tools/platform >/dev/null
+	@k3d image import -c $(CLUSTER) llm-api:$(API_V) mock-engine:$(ENG_V) llm-agent:$(AGENT_V) platform-tools:$(TOOLS_V) 2>&1 | tail -1
 
 k8s-deploy:
 	@components/gateway/mkcert.sh >/dev/null
@@ -164,12 +167,13 @@ k8s-deploy:
 	@$(K) create configmap obs-scrape --from-file=scrape.yaml=components/obs/otelcol/scrape-k8s.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@$(K) create configmap obs-provider --from-file=components/obs/grafana/dashboards.yaml --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
 	@$(K) create configmap obs-dashboards --from-file=components/obs/grafana/dashboards --dry-run=client -o yaml | kubectl --context k3d-$(CLUSTER) apply -f - >/dev/null
-	@for f in obs redis engine api ui gateway; do \
+	@for f in obs redis engine api tools agent ui gateway; do \
 	  h=$$(cat components/api/config/api.yaml $(RUN)/envoy-k8s.yaml components/ui/index.html | shasum | cut -c1-12); \
 	  oh=$$(cat components/obs/otelcol/scrape-k8s.yaml components/obs/grafana/dashboards.yaml components/obs/grafana/dashboards/* | shasum | cut -c1-12); \
-	  sed -e "s|CONFIG_HASH|$$h|" -e "s|OBS_HASH|$$oh|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|OBS_IMAGE|$(OBS_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e 's|API_VERSION, value: "[0-9.]*"|API_VERSION, value: "$(API_V)"|' -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" deploy/k8s/$$f.yaml \
+	  sed -e "s|CONFIG_HASH|$$h|" -e "s|OBS_HASH|$$oh|" -e "s|ENVOY_IMAGE|$(ENVOY_IMAGE)|" -e "s|OBS_IMAGE|$(OBS_IMAGE)|" -e "s|llm-api:[0-9.]*|llm-api:$(API_V)|" -e 's|API_VERSION, value: "[0-9.]*"|API_VERSION, value: "$(API_V)"|' -e "s|mock-engine:[0-9.]*|mock-engine:$(ENG_V)|" \
+	      -e "s|llm-agent:[0-9.]*|llm-agent:$(AGENT_V)|" -e 's|AGENT_VERSION, value: "[0-9.]*"|AGENT_VERSION, value: "$(AGENT_V)"|' -e "s|platform-tools:[0-9.]*|platform-tools:$(TOOLS_V)|" deploy/k8s/$$f.yaml \
 	  | kubectl --context k3d-$(CLUSTER) apply -f - | sed 's/^/  /'; done
-	@for d in obs redis engine api ui gateway; do $(K) rollout status deploy/$$d --timeout=420s | tail -1; done   # obs는 첫 실행 때 이미지(약 900MB)를 받느라 몇 분 걸린다
+	@for d in obs redis engine api tools agent ui gateway; do $(K) rollout status deploy/$$d --timeout=420s | tail -1; done   # obs는 첫 실행 때 이미지(약 900MB)를 받느라 몇 분 걸린다
 	@echo mock-7b > $(RUN)/k8s-model
 	@curl -s --retry 30 --retry-all-errors --retry-delay 1 --cacert $(CA) https://localhost:9443/health; echo
 	@echo "UI: https://localhost:9443/   Grafana: http://localhost:3001/d/llm-serving"

@@ -41,6 +41,7 @@ spec:
   ports:
   - {name: otlp-grpc, port: 4317}
   - {name: otlp-http, port: 4318}
+  - {name: prometheus, port: 9090}   # 6단계: 툴 서버(tools)가 메트릭을 조회한다. 클러스터 안에서만
 ---
 # Grafana만 밖으로 (k3d가 맥의 3001을 이 Service의 3000으로 연결). 수집 입구(4317/4318)는 밖에 내놓지 않는다
 apiVersion: v1
